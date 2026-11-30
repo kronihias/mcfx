@@ -49,6 +49,33 @@ constexpr int kRecvInviteDeadlineMs = 5000;
 // admit audio.
 constexpr int kRecvRejectKeepMs     = 30000;
 
+// ---- Robust (Wi-Fi) mode ---------------------------------------------------
+// Buffer target = max (user floor, 1.5 x measured jitter + resend margin),
+// within [kRobustMinMs, kRobustMaxMs]. The margin is what makes a resend
+// arrive in time: first request at once, repeats after kNackFirstRtoSec and
+// then 1.5x longer each time, so the minimum buffer fits three attempts.
+constexpr int    kRobustMinMs          = 60;
+constexpr int    kRobustMaxMs          = 300;
+constexpr int    kRobustRetxMarginMs   = 40;
+constexpr double kNackFirstRtoSec      = 0.015;
+constexpr double kNackMaxRtoSec        = 0.120;
+constexpr int    kNackMaxTries         = 10;
+constexpr double kNackKeepAliveSec     = 1.0;
+constexpr size_t kMaxHoles             = 64;
+// Starvation handling on the audio thread. While the ring is empty the
+// playout position keeps running and silence goes out, so a network stall
+// resumes in place. If packets ARE arriving but stay behind the playout
+// position, the sender's own timeline has slipped (its host stalled): no
+// amount of waiting fixes that, so re-align after kStarveBehindMs of it.
+// kStarveMaxMs bounds the wait when nothing arrives at all; it has to stay
+// below the ring length so the playout position never laps the ring.
+constexpr int    kStarveBehindMs       = 60;
+constexpr int    kStarveMaxMs          = 400;
+// Jitter estimator: kJitterBuckets buckets of kJitterBucketSec each.
+constexpr int    kJitterBuckets        = 16;
+constexpr double kJitterBucketSec      = 2.0;
+constexpr int    kJitterBaselineBuckets = 4;
+
 namespace {
     void hashPasswordRecv (const juce::String& pw, std::uint8_t out[32]) noexcept
     {
@@ -168,13 +195,114 @@ struct RecvStream::PeerStream
     double prefillSmoothFrames = 0.0;
     bool   prefillSmoothInited = false;
 
+    // ---- Robust (Wi-Fi) mode state ---------------------------------------
+    //
+    // Jitter-derived buffer target in ms; 0 while robust mode is off. Acts
+    // as a second floor in recomputeBuffer().
+    std::atomic<int> robustTargetMs { 0 };
+
+    // Frame ranges the ring is missing behind writeFramePos: zero-filled
+    // when the gap was seen, overwritten if the packet turns up (late or
+    // resent) before playout gets there. NetThread only.
+    struct Hole
+    {
+        uint64_t start = 0, end = 0;     // [start, end) in 64-bit frame positions
+        uint64_t origLen = 0;            // length when first seen (frames)
+        double   nextReqSec = 0.0;       // when to (re-)ask the sender
+        int      tries = 0;
+    };
+    std::vector<Hole> holes;
+
+    bool   senderRetxCapable = false;    // NetThread writes, UI reads (benign)
+    double lastNackSentSec   = 0.0;      // NetThread
+
+    std::atomic<uint64_t> recoveredFrames { 0 };
+    std::atomic<uint64_t> lostFrames      { 0 };
+    std::atomic<uint64_t> starvedFrames   { 0 };
+    std::atomic<uint64_t> nacksSent       { 0 };
+
+    // Arrival-jitter estimator (NetThread). Per packet, d = arrival time -
+    // sender timestamp: an unknown clock offset plus the network delay. The
+    // offset drifts slowly, so the baseline is the minimum d over the last
+    // few buckets, and a packet's excess over it is how late it was. The
+    // estimate is the largest excess over all buckets (~30 s peak hold).
+    struct JitterBucket { double minD = 1.0e300; double peak = 0.0; };
+    JitterBucket jitterBuckets[kJitterBuckets];
+    int    jitterIdx        = 0;
+    double jitterBucketStartSec = 0.0;
+    bool   jitterInited     = false;
+    std::atomic<int> jitterMs { 0 };
+
+    void resetJitter() noexcept
+    {
+        for (auto& b : jitterBuckets) b = {};
+        jitterIdx = 0;
+        jitterInited = false;
+        jitterMs.store (0, std::memory_order_relaxed);
+    }
+
+    void noteArrival (double arrivalSec, uint64_t txUs) noexcept
+    {
+        const double d = arrivalSec - (double) txUs * 1e-6;
+        if (! jitterInited)
+        {
+            jitterInited = true;
+            jitterBucketStartSec = arrivalSec;
+        }
+        else if (arrivalSec - jitterBucketStartSec >= kJitterBucketSec)
+        {
+            jitterIdx = (jitterIdx + 1) % kJitterBuckets;
+            jitterBuckets[jitterIdx] = {};
+            jitterBucketStartSec = arrivalSec;
+        }
+        auto& cur = jitterBuckets[jitterIdx];
+        if (d < cur.minD) cur.minD = d;
+
+        double base = cur.minD;
+        for (int i = 1; i < kJitterBaselineBuckets; ++i)
+        {
+            const auto& b = jitterBuckets[(jitterIdx + kJitterBuckets - i) % kJitterBuckets];
+            if (b.minD < base) base = b.minD;
+        }
+        const double excess = d - base;
+        if (excess > cur.peak) cur.peak = excess;
+    }
+
+    double jitterPeakSec() const noexcept
+    {
+        double peak = 0.0;
+        for (const auto& b : jitterBuckets)
+            if (b.peak > peak) peak = b.peak;
+        return peak;
+    }
+
+    // Frames the audio thread may be reading right now, counted from the
+    // read position: a late packet is only written into the ring if it lies
+    // beyond this, so NetThread never writes where the audio thread reads.
+    int lateGuardFrames() const noexcept
+    {
+        const double perBlock = (outputSampleRate > 0)
+            ? (double) outputBlockSize * (double) sampleRate / (double) outputSampleRate
+            : (double) outputBlockSize;
+        return (int) (2.5 * perBlock) + resTaps + 16;
+    }
+
+    // Starvation tracking (audio thread only), see kStarve* above.
+    int      starveBlocks         = 0;   // consecutive starved blocks
+    int      starveProgressBlocks = 0;   // ... during which packets still arrived
+    uint64_t starveLastWrite      = 0;
+    // Audio thread -> NetThread: the stream has to be re-aligned to whatever
+    // the sender transmits next (the playout position ran away from it).
+    std::atomic<bool> needRealign { false };
+
     // Recompute effectiveBufMs + prefillFrames from the user-set floor
     // and the per-peer adaptive extra. Called whenever either changes.
     // Caps total at 500 ms to bound worst-case latency.
     void recomputeBuffer (int floorMs) noexcept
     {
         const int extra = autoExtraMs.load (std::memory_order_relaxed);
-        const int eff   = juce::jlimit (0, 500, floorMs + extra);
+        const int base  = juce::jmax (floorMs, robustTargetMs.load (std::memory_order_relaxed));
+        const int eff   = juce::jlimit (0, 500, base + extra);
         effectiveBufMs.store (eff, std::memory_order_relaxed);
         const int frames = (eff * sampleRate) / 1000;
         prefillFrames.store (juce::jmax (period, frames),
@@ -196,6 +324,16 @@ struct RecvStream::PeerStream
         lastLossTimeSec.store (nowSec, std::memory_order_relaxed);
         recomputeBuffer (floorMs);
         return neu;
+    }
+
+    // Fixed-step bump for robust mode, where the buffer is already sized
+    // from measurements and a starved block only says "a little more".
+    void bumpAutoExtraBy (int stepMs, int floorMs, double nowSec) noexcept
+    {
+        const int cur = autoExtraMs.load (std::memory_order_relaxed);
+        autoExtraMs.store (juce::jmin (200, cur + stepMs), std::memory_order_relaxed);
+        lastLossTimeSec.store (nowSec, std::memory_order_relaxed);
+        recomputeBuffer (floorMs);
     }
 
     // Aggressive bump used for audio-thread underrun events. Underruns
@@ -742,6 +880,36 @@ void RecvStream::setJitterFloorMs (int ms) noexcept
     }
 }
 
+void RecvStream::setRobustMode (bool on) noexcept
+{
+    if (robustMode.exchange (on, std::memory_order_acq_rel) == on) return;
+
+    std::shared_ptr<PeerList> snap;
+    {
+        const juce::ScopedLock sl (peersLock);
+        snap = peers;
+    }
+    if (! snap) return;
+
+    const int floorMs = jitterFloorMs.load (std::memory_order_relaxed);
+    for (auto& p : *snap)
+    {
+        if (! p) continue;
+        // On: start from the minimum target; serviceRobust() raises it as
+        // jitter is measured. Off: back to the plain floor. Either way the
+        // buffer depth changes like a user edit of the floor does.
+        p->robustTargetMs.store (on ? kRobustMinMs : 0, std::memory_order_relaxed);
+        p->recomputeBuffer (floorMs);
+
+        const int curFill    = p->fillFramesNow();
+        const int targetFill = p->prefillFrames.load (std::memory_order_acquire);
+        if (curFill > targetFill + (p->period / 2))
+            p->pendingReadAdvance.fetch_add (curFill - targetFill, std::memory_order_release);
+        else if (curFill < targetFill)
+            p->primed.store (false, std::memory_order_release);
+    }
+}
+
 std::vector<RecvStream::PeerSnapshot> RecvStream::snapshotPeers() const
 {
     std::shared_ptr<PeerList> snap;
@@ -798,6 +966,13 @@ std::vector<RecvStream::PeerSnapshot> RecvStream::snapshotPeers() const
         s.rcZ3            = p->rcZ3;
         s.rcNominalRatio  = p->rcNominalRatio;
         s.smoothedNetSpreadMs = p->smoothedNetSpreadSec * 1000.0;
+        s.senderRetxCapable = p->senderRetxCapable;
+        s.jitterMs          = p->jitterMs.load        (std::memory_order_relaxed);
+        s.robustTargetMs    = p->robustTargetMs.load  (std::memory_order_relaxed);
+        s.recoveredFrames   = p->recoveredFrames.load (std::memory_order_relaxed);
+        s.lostFrames        = p->lostFrames.load      (std::memory_order_relaxed);
+        s.starvedFrames     = p->starvedFrames.load   (std::memory_order_relaxed);
+        s.nacksSent         = p->nacksSent.load       (std::memory_order_relaxed);
         out.push_back (std::move (s));
     }
     return out;
@@ -1505,7 +1680,13 @@ void RecvStream::netRecvOnce()
     netHousekeeping();
 
     if (! socketBound || ! socket) { juce::Thread::sleep (5); return; }
-    if (! socket->waitUntilReady (true, 20)) return;
+
+    // Also before the wait: a hole has to be re-requested on time even when
+    // nothing else arrives. The wait below caps how late that can be.
+    const bool robust = robustMode.load (std::memory_order_relaxed);
+    if (robust) serviceRobust();
+
+    if (! socket->waitUntilReady (true, robust ? 5 : 20)) return;
 
     uint8_t buf[2048];
     juce::String senderHost;
@@ -1560,6 +1741,149 @@ void RecvStream::netRecvOnce()
     // if there's nothing pending so the no-op cost is a single locked walk
     // of `accepted`.
     tickInviteRetries();
+}
+
+// ---------------------------------------------------------------------------
+// Robust (Wi-Fi) mode — NetThread
+// ---------------------------------------------------------------------------
+
+void RecvStream::sendNack (PeerStream& peer, const NackRange* ranges, int n) noexcept
+{
+    if (! socket || ! socketBound || ! peer.senderRetxCapable) return;
+    n = juce::jlimit (0, kMaxNackRanges, n);
+
+    uint8_t buf[kNackHeaderBytes + kMaxNackRanges * sizeof (NackRange)] {};
+    auto* hdr = reinterpret_cast<CommonHeader*> (buf);
+    auto* np  = reinterpret_cast<NackPayload*> (buf + sizeof (CommonHeader));
+
+    std::memcpy (hdr->magic, kMagic, sizeof (kMagic));
+    hdr->ptype  = PT_NACK;
+    hdr->sender = receiverUid;
+    np->nranges = static_cast<uint16_t> (n);
+    if (n > 0)
+        std::memcpy (buf + kNackHeaderBytes, ranges, static_cast<size_t> (n) * sizeof (NackRange));
+
+    // To where the stream comes from: the sender transmits DATA from the
+    // same socket it listens on.
+    ::sendto (socket->getRawSocketHandle(), reinterpret_cast<const char*> (buf),
+              static_cast<size_t> (kNackHeaderBytes) + static_cast<size_t> (n) * sizeof (NackRange), 0,
+              reinterpret_cast<const sockaddr*> (&peer.lastFrom), sizeof (peer.lastFrom));
+
+    peer.lastNackSentSec = std::chrono::duration<double> (
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (n > 0)
+        peer.nacksSent.fetch_add (1, std::memory_order_relaxed);
+}
+
+void RecvStream::serviceRobust() noexcept
+{
+    std::shared_ptr<PeerList> snap;
+    {
+        const juce::ScopedLock sl (peersLock);
+        snap = peers;
+    }
+    if (! snap) return;
+
+    // Same clock as parsePacket's arrivalSec (hole timers, jitter buckets).
+    const double nowSec = std::chrono::duration<double> (
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int floorMs = jitterFloorMs.load (std::memory_order_relaxed);
+
+    for (auto& p : *snap)
+    {
+        if (! p) continue;
+
+        // ---- Holes: give up on the ones playout has reached, re-ask for
+        //      the rest when their timer is due.
+        const uint64_t deadline = p->readFramePos.load (std::memory_order_acquire)
+                                + static_cast<uint64_t> (p->lateGuardFrames());
+        NackRange due[kMaxNackRanges];
+        int  nDue    = 0;
+        bool expired = false;
+        uint64_t longestLost = 0;   // frames: original length of the longest hole that lost data this pass
+
+        for (size_t i = 0; i < p->holes.size(); )
+        {
+            auto& h = p->holes[i];
+            if (h.end <= deadline)
+            {
+                longestLost = juce::jmax (longestLost, h.origLen);
+                p->lostFrames.fetch_add (h.end - h.start, std::memory_order_relaxed);
+                p->holes.erase (p->holes.begin() + static_cast<std::ptrdiff_t> (i));
+                expired = true;
+                continue;
+            }
+            if (h.start < deadline)
+            {
+                longestLost = juce::jmax (longestLost, h.origLen);
+                p->lostFrames.fetch_add (deadline - h.start, std::memory_order_relaxed);
+                h.start = deadline;
+                expired = true;
+            }
+            if (p->senderRetxCapable && h.tries < kNackMaxTries
+                && nowSec >= h.nextReqSec && nDue < kMaxNackRanges)
+            {
+                due[nDue++] = { static_cast<uint32_t> (h.start),
+                                static_cast<uint32_t> (h.end - h.start) };
+                const double rto = juce::jmin (kNackMaxRtoSec,
+                                               kNackFirstRtoSec * std::pow (1.5, (double) h.tries));
+                h.nextReqSec = nowSec + rto;
+                ++h.tries;
+            }
+            ++i;
+        }
+
+        // A loss that reached playout means the buffer was too shallow for
+        // the resend to make it (or the sender can't resend at all): grow
+        // it, at most once a second so one loss burst counts once.
+        if (expired)
+        {
+            const double jnow = juce::Time::getMillisecondCounterHiRes() / 1000.0;
+            bool sized = false;
+
+            // A whole burst went missing and outlasted the buffer (the link
+            // dropped out rather than delayed). The jitter estimate can't
+            // see that — nothing arrived late — so size the buffer for it
+            // directly: the burst's length plus the resend margin.
+            if (p->senderRetxCapable && p->sampleRate > 0)
+            {
+                const int needMs = (int) (longestLost * 1000 / (uint64_t) p->sampleRate)
+                                 + kRobustRetxMarginMs;
+                const int baseMs = juce::jmax (floorMs, p->robustTargetMs.load (std::memory_order_relaxed));
+                const int extra  = juce::jmin (200, needMs - baseMs);
+                if (extra > p->autoExtraMs.load (std::memory_order_relaxed))
+                {
+                    p->autoExtraMs.store (extra, std::memory_order_relaxed);
+                    p->lastLossTimeSec.store (jnow, std::memory_order_relaxed);
+                    p->recomputeBuffer (floorMs);
+                    sized = true;
+                }
+            }
+
+            // Otherwise (single packets whose resends didn't make it, or a
+            // sender that can't resend) take the usual step.
+            const double last = p->lastLossTimeSec.load (std::memory_order_relaxed);
+            if (! sized && (last < 0.0 || jnow - last > 1.0))
+                p->bumpAutoExtra (floorMs, jnow);
+        }
+
+        if (nDue > 0
+            || (p->senderRetxCapable && nowSec - p->lastNackSentSec >= kNackKeepAliveSec))
+            sendNack (*p, due, nDue);
+
+        // ---- Buffer target from the measured arrival jitter, in 5 ms steps.
+        const double jitterSec = p->jitterPeakSec();
+        p->jitterMs.store ((int) std::lround (jitterSec * 1000.0), std::memory_order_relaxed);
+        int target = (int) std::ceil ((1.5 * jitterSec * 1000.0 + kRobustRetxMarginMs) / 5.0) * 5;
+        target = juce::jlimit (kRobustMinMs, kRobustMaxMs, target);
+        // Robust mode may have been switched off while we were in here.
+        if (! robustMode.load (std::memory_order_relaxed)) target = 0;
+        if (target != p->robustTargetMs.load (std::memory_order_relaxed))
+        {
+            p->robustTargetMs.store (target, std::memory_order_relaxed);
+            p->recomputeBuffer (floorMs);
+        }
+    }
 }
 
 RecvStream::PeerStream* RecvStream::findOrCreatePeer (uint32_t uid,
@@ -1621,6 +1945,9 @@ RecvStream::PeerStream* RecvStream::findOrCreatePeer (uint32_t uid,
     // yet (the audio thread is already running on outputBlockSize).
     entry->sampleRate    = outputSampleRate;
     entry->period        = juce::jmax (64, outputBlockSize);
+    entry->holes.reserve (kMaxHoles);
+    if (robustMode.load (std::memory_order_relaxed))
+        entry->robustTargetMs.store (kRobustMinMs, std::memory_order_relaxed);
     entry->recomputeBuffer (jitterFloorMs.load (std::memory_order_relaxed));
 
     // Ring sized at 8 sender periods of headroom — enough to handle a
@@ -1720,6 +2047,15 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
 
     peer->recvPackets.fetch_add (1, std::memory_order_relaxed);
     peer->recvBytes.fetch_add (static_cast<uint64_t> (nbytes), std::memory_order_relaxed);
+
+    if (hdr.ptype == PT_DESC || hdr.ptype == PT_DATA)
+        peer->senderRetxCapable = (hdr.flags & HF_RETX_CAPABLE) != 0;
+
+    const bool robust = robustMode.load (std::memory_order_relaxed);
+    // Holes recorded before robust mode was switched off are of no use
+    // once it comes back on.
+    if (! robust && ! peer->holes.empty())
+        peer->holes.clear();
 
     if (hdr.ptype == PT_DESC)
     {
@@ -1833,6 +2169,26 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
     }
     const uint64_t endFrame   = startFrame + static_cast<uint64_t> (frames);
 
+    // Robust mode: feed the arrival-jitter estimator with every original
+    // transmission. A resend carries its original timestamp and would read
+    // as a packet that took the whole recovery time to arrive.
+    if (robust && (hdr.flags & HF_RETRANSMIT) == 0)
+        peer->noteArrival (arrivalSec, data.tx_us);
+
+    // Robust mode: the audio thread gave up waiting for this stream (see
+    // kStarve*) and left its playout position somewhere ahead of anything
+    // the sender will transmit. Start over from this packet, exactly as for
+    // a restarted stream.
+    if (peer->needRealign.exchange (false, std::memory_order_acq_rel) && peer->haveSeenData)
+    {
+        peer->primed.store (false, std::memory_order_release);
+        peer->writeFramePos.store (startFrame, std::memory_order_release);
+        peer->readFramePos.store  (startFrame, std::memory_order_release);
+        peer->resetRateLoop();
+        peer->resetDll();
+        peer->holes.clear();
+    }
+
     // First DATA packet for this peer: align positions to the sender's
     // current count instead of leaving them at the default 0. Without
     // this we'd treat the sender's accumulated frame count as a "gap"
@@ -1870,6 +2226,7 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
             peer->readFramePos.store  (startFrame, std::memory_order_release);
             peer->resetRateLoop();
             peer->resetDll();
+            peer->holes.clear();
             peer->streamRestarts.fetch_add (1, std::memory_order_relaxed);
             std::cerr << "mcfx_recv: sender uid=" << std::hex << hdr.sender << std::dec
                       << " frame count jumped back (" << curWrite << " -> " << startFrame
@@ -1877,64 +2234,12 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
         }
     }
 
-    auto curWrite = peer->writeFramePos.load (std::memory_order_acquire);
-    if (endFrame <= curWrite)
-    {
-        peer->droppedReorder.fetch_add (1, std::memory_order_relaxed);
-        return;
-    }
-
-    // Gap fill: if startFrame > curWrite, the ring positions in
-    // [curWrite, startFrame) are zero-filled (already zero from
-    // construction; we just have to advance writeFramePos through them).
-    if (startFrame > curWrite)
-    {
-        const uint64_t gap = startFrame - curWrite;
-        peer->gapFrames.fetch_add (gap, std::memory_order_relaxed);
-
-        // Adaptive jitter: a gap means packets were lost in transit.
-        // Grow the per-peer buffer so the next loss is more likely to
-        // be absorbed by buffered audio rather than reaching the audio
-        // thread as an underrun.
-        const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
-        peer->bumpAutoExtra (jitterFloorMs.load (std::memory_order_relaxed), nowSec);
-
-        // Zero out the ring slots we're about to skip — otherwise stale
-        // audio from a wrap-around earlier could leak through.
-        const uint64_t ringMod = static_cast<uint64_t> (peer->ringFrames);
-        if (gap >= ringMod)
-        {
-            std::fill (peer->ring.begin(), peer->ring.end(), 0.0f);
-        }
-        else
-        {
-            const int fromIdx = static_cast<int> (curWrite % ringMod);
-            const int toIdx   = static_cast<int> (startFrame % ringMod);
-            if (toIdx > fromIdx)
-            {
-                std::fill (peer->ring.begin() + fromIdx * chans,
-                           peer->ring.begin() + toIdx   * chans,
-                           0.0f);
-            }
-            else
-            {
-                std::fill (peer->ring.begin() + fromIdx * chans,
-                           peer->ring.end(), 0.0f);
-                std::fill (peer->ring.begin(),
-                           peer->ring.begin() + toIdx * chans,
-                           0.0f);
-            }
-        }
-        curWrite = startFrame;
-    }
-
     // Decode the wire payload into the ring (which always stores float
     // frames so the audio thread reads cheaply). For SF_FLOAT32 this is
     // a memcpy; for int16/int24 we expand on the fly. Bandwidth savings
     // happen on the wire; CPU cost stays modest because nbytes is small.
     const uint8_t* payload = buf + kDataHeaderBytes;
-    const uint64_t ringMod = static_cast<uint64_t> (peer->ringFrames);
-    const int dstFrameBase = static_cast<int> (startFrame % ringMod);
+    const int dstFrameBase = static_cast<int> (startFrame % static_cast<uint64_t> (peer->ringFrames));
     const int totalSamples = frames * chans;
 
     auto decodeInto = [fmt, payload, chans] (float* dst, int firstSample, int nSamples)
@@ -1971,17 +2276,157 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
         }
     };
 
-    if (dstFrameBase + frames <= peer->ringFrames)
+    auto writePacketToRing = [&]
     {
-        decodeInto (peer->ring.data() + dstFrameBase * chans, 0, totalSamples);
-    }
-    else
+        if (dstFrameBase + frames <= peer->ringFrames)
+        {
+            decodeInto (peer->ring.data() + dstFrameBase * chans, 0, totalSamples);
+        }
+        else
+        {
+            const int firstFrames  = peer->ringFrames - dstFrameBase;
+            const int firstSamples = firstFrames * chans;
+            decodeInto (peer->ring.data() + dstFrameBase * chans, 0, firstSamples);
+            decodeInto (peer->ring.data(), firstSamples, totalSamples - firstSamples);
+        }
+    };
+
+    auto curWrite = peer->writeFramePos.load (std::memory_order_acquire);
+    if (endFrame <= curWrite)
     {
-        const int firstFrames  = peer->ringFrames - dstFrameBase;
-        const int firstSamples = firstFrames * chans;
-        decodeInto (peer->ring.data() + dstFrameBase * chans, 0, firstSamples);
-        decodeInto (peer->ring.data(), firstSamples, totalSamples - firstSamples);
+        // Behind the write position: a duplicate, or a packet that was
+        // overtaken (or resent after a NACK). Legacy mode drops it. Robust
+        // mode writes it into the ring if it fills a recorded hole that the
+        // audio thread hasn't reached yet.
+        if (robust && ! peer->holes.empty())
+        {
+            const auto curRead = peer->readFramePos.load (std::memory_order_acquire);
+            if (startFrame >= curRead + static_cast<uint64_t> (peer->lateGuardFrames()))
+            {
+                // Take [startFrame, endFrame) out of the hole list; a hole
+                // the packet only partly covers is trimmed or split.
+                uint64_t filled = 0;
+                for (size_t i = 0; i < peer->holes.size(); )
+                {
+                    auto& h = peer->holes[i];
+                    const uint64_t a = juce::jmax (h.start, startFrame);
+                    const uint64_t b = juce::jmin (h.end,   endFrame);
+                    if (a >= b) { ++i; continue; }
+                    filled += b - a;
+                    if (a == h.start && b == h.end)
+                    {
+                        peer->holes.erase (peer->holes.begin() + static_cast<std::ptrdiff_t> (i));
+                        continue;
+                    }
+                    if (a == h.start)     h.start = b;
+                    else if (b == h.end)  h.end   = a;
+                    else
+                    {
+                        auto tail = h;
+                        tail.start = b;
+                        h.end = a;
+                        if (peer->holes.size() < kMaxHoles)
+                        {
+                            peer->holes.insert (peer->holes.begin() + static_cast<std::ptrdiff_t> (i) + 1, tail);
+                            ++i;   // step over the tail just inserted
+                        }
+                    }
+                    ++i;
+                }
+                if (filled > 0)
+                {
+                    writePacketToRing();
+                    peer->recoveredFrames.fetch_add (filled, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        // A resend that lost the race against another copy of the same
+        // packet is expected, not a reordering drop.
+        if ((hdr.flags & HF_RETRANSMIT) == 0)
+            peer->droppedReorder.fetch_add (1, std::memory_order_relaxed);
+        return;
     }
+
+    // Gap fill: if startFrame > curWrite, the ring positions in
+    // [curWrite, startFrame) are zero-filled (already zero from
+    // construction; we just have to advance writeFramePos through them).
+    if (startFrame > curWrite)
+    {
+        const uint64_t gap = startFrame - curWrite;
+        peer->gapFrames.fetch_add (gap, std::memory_order_relaxed);
+
+        // Adaptive jitter: a gap means packets were lost in transit.
+        // Grow the per-peer buffer so the next loss is more likely to
+        // be absorbed by buffered audio rather than reaching the audio
+        // thread as an underrun.
+        //
+        // Robust mode doesn't grow the buffer here: it records the hole
+        // and asks the sender for it. The buffer only grows if the hole is
+        // still open when playout reaches it (see serviceRobust).
+        if (! robust)
+        {
+            const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
+            peer->bumpAutoExtra (jitterFloorMs.load (std::memory_order_relaxed), nowSec);
+        }
+        else if (gap <= static_cast<uint64_t> (peer->sampleRate))
+        {
+            // Longer than a second is an outage, not a loss: nothing a
+            // resend could repair in time.
+            if (peer->holes.size() >= kMaxHoles)
+            {
+                peer->lostFrames.fetch_add (peer->holes.front().end - peer->holes.front().start,
+                                            std::memory_order_relaxed);
+                peer->holes.erase (peer->holes.begin());
+            }
+            PeerStream::Hole h;
+            h.start      = curWrite;
+            h.end        = startFrame;
+            h.origLen    = gap;
+            h.nextReqSec = arrivalSec + kNackFirstRtoSec;
+            h.tries      = 1;
+            peer->holes.push_back (h);
+
+            // Ask right away; serviceRobust() repeats it if need be.
+            const NackRange r { static_cast<uint32_t> (h.start),
+                                static_cast<uint32_t> (h.end - h.start) };
+            sendNack (*peer, &r, 1);
+        }
+        else
+        {
+            peer->lostFrames.fetch_add (gap, std::memory_order_relaxed);
+        }
+
+        // Zero out the ring slots we're about to skip — otherwise stale
+        // audio from a wrap-around earlier could leak through.
+        const uint64_t ringMod = static_cast<uint64_t> (peer->ringFrames);
+        if (gap >= ringMod)
+        {
+            std::fill (peer->ring.begin(), peer->ring.end(), 0.0f);
+        }
+        else
+        {
+            const int fromIdx = static_cast<int> (curWrite % ringMod);
+            const int toIdx   = static_cast<int> (startFrame % ringMod);
+            if (toIdx > fromIdx)
+            {
+                std::fill (peer->ring.begin() + fromIdx * chans,
+                           peer->ring.begin() + toIdx   * chans,
+                           0.0f);
+            }
+            else
+            {
+                std::fill (peer->ring.begin() + fromIdx * chans,
+                           peer->ring.end(), 0.0f);
+                std::fill (peer->ring.begin(),
+                           peer->ring.begin() + toIdx * chans,
+                           0.0f);
+            }
+        }
+        curWrite = startFrame;
+    }
+
+    writePacketToRing();
 
     peer->writeFramePos.store (endFrame, std::memory_order_release);
 
@@ -2079,6 +2524,7 @@ void RecvStream::pullAndMix (float* const* out,
 
     const int floorMs = jitterFloorMs.load (std::memory_order_relaxed);
     const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
+    const bool robust = robustMode.load (std::memory_order_relaxed);
 
     // ---------------------------------------------------------------------
     // Anticipative-render detection. REAPER (and a few other hosts) can
@@ -2241,9 +2687,15 @@ void RecvStream::pullAndMix (float* const* out,
         {
             // alpha = 1 - exp(-blockTime / tau) for tau = 30 s.
             // For blockTime ≈ 1.33 ms (64 frames @ 48 kHz), alpha ≈ 4.4e-5.
+            // Robust mode deepens the buffer faster (10 s): there the
+            // target rises because the link just proved worse than the
+            // buffer, and every second spent shallow risks another
+            // dropout. That costs up to ~1 % of pitch for a few seconds
+            // per 100 ms of growth. Giving latency back stays slow.
+            const double tauSec = (robust && (double) prefill > p->prefillSmoothFrames) ? 10.0 : 30.0;
             const double alpha = (outputBlockSize > 0 && outputSampleRate > 0)
                 ? (1.0 - std::exp (-(double) outputBlockSize
-                                    / ((double) outputSampleRate * 30.0)))
+                                    / ((double) outputSampleRate * tauSec)))
                 : 4.4e-5;
             p->prefillSmoothFrames += alpha * ((double) prefill - p->prefillSmoothFrames);
         }
@@ -2411,6 +2863,20 @@ void RecvStream::pullAndMix (float* const* out,
             }
         }
 
+        // Robust mode: if the ring can't feed this block, the fill level
+        // says nothing about the clocks — the network is holding the audio
+        // back. Leave the rate loop where it is rather than let it chase
+        // an empty ring; the block is handled as starved further down.
+        bool holdLoop = false;
+        if (robust)
+        {
+            const unsigned int wantPre = resampleGetRequiredSamples (
+                p->resampler, blockSize, p->rcNominalRatio * p->rcRcorr);
+            holdLoop = (uint64_t) fillNow < (uint64_t) wantPre;
+        }
+
+        if (! holdLoop)
+        {
         // Loop step (only when primed; primed gate sits above this block).
         p->rcZ1 += p->rcW0 * (p->rcW1 * err - p->rcZ1);
         p->rcZ2 += p->rcW0 * (p->rcZ1 - p->rcZ2);
@@ -2442,6 +2908,7 @@ void RecvStream::pullAndMix (float* const* out,
         // wobble a few cents while we lock; then it settles.
         if (++p->rcBlocksSinceLock == p->rcBlocksToFastPhase)
             p->setLoopBw (0.05);
+        } // ! holdLoop
 
         const double ratio = p->rcNominalRatio * p->rcRcorr;
 
@@ -2462,7 +2929,51 @@ void RecvStream::pullAndMix (float* const* out,
         const auto curRead  = p->readFramePos.load  (std::memory_order_acquire);
         const auto curWrite = p->writeFramePos.load (std::memory_order_acquire);
         const auto avail    = (curWrite > curRead) ? (curWrite - curRead) : 0;
-        if (avail < (uint64_t) wantIn)
+        if (robust && avail < (uint64_t) wantIn)
+        {
+            // Starved in robust mode: play what there is, pad with silence
+            // and let the playout position run on (below), so that when the
+            // network delivers again the stream resumes in place — no
+            // re-buffering, no mute, latency unchanged. Audio that arrives
+            // for the time we were silent is simply behind the playout
+            // position by then.
+            if (p->starveBlocks == 0)
+            {
+                p->starveProgressBlocks = 0;
+                p->starveLastWrite      = curWrite;
+                // The buffer was too shallow for whatever just happened.
+                const double lastLoss = p->lastLossTimeSec.load (std::memory_order_relaxed);
+                if (nowSec - p->rcPrimeTimeSec > 1.0
+                    && (lastLoss < 0.0 || nowSec - lastLoss > 1.0))
+                    p->bumpAutoExtraBy (10, floorMs, nowSec);
+            }
+            ++p->starveBlocks;
+            if (curWrite != p->starveLastWrite)
+            {
+                ++p->starveProgressBlocks;
+                p->starveLastWrite = curWrite;
+            }
+
+            const double blockMs = (outputSampleRate > 0)
+                ? 1000.0 * (double) blockSize / (double) outputSampleRate : 1.0;
+            const int behindBlocks = juce::jmax (4, (int) std::ceil (kStarveBehindMs / blockMs));
+            if (p->starveProgressBlocks >= behindBlocks
+                || (double) p->starveBlocks * blockMs >= (double) kStarveMaxMs)
+            {
+                // Either packets keep arriving behind the playout position
+                // (the sender's timeline slipped) or nothing has arrived for
+                // too long. Waiting won't help: drop the stream and have
+                // NetThread re-align it to the next packet.
+                p->underruns.fetch_add (1, std::memory_order_relaxed);
+                p->pullUnderruns.fetch_add (1, std::memory_order_relaxed);
+                p->primed.store (false, std::memory_order_release);
+                p->needRealign.store (true, std::memory_order_release);
+                p->starveBlocks = 0;
+                p->starveProgressBlocks = 0;
+                continue;
+            }
+        }
+        else if (avail < (uint64_t) wantIn)
         {
             p->underruns.fetch_add (1, std::memory_order_relaxed);
             p->pullUnderruns.fetch_add (1, std::memory_order_relaxed); // logged by NetThread
@@ -2484,11 +2995,26 @@ void RecvStream::pullAndMix (float* const* out,
         if ((size_t) wantIn > scratchCap)
             continue;   // shouldn't happen — sizing is generous
 
+        // haveIn < wantIn only on a starved robust-mode block.
+        const int haveIn = (int) juce::jmin ((uint64_t) wantIn, avail);
+        if (haveIn == (int) wantIn)
+        {
+            p->starveBlocks = 0;
+            p->starveProgressBlocks = 0;
+        }
+        else
+        {
+            std::memset (p->resInScratch.data() + (size_t) haveIn * (size_t) chans, 0,
+                         (size_t) ((int) wantIn - haveIn) * (size_t) chans * sizeof (float));
+            p->starvedFrames.fetch_add ((uint64_t) ((int) wantIn - haveIn),
+                                        std::memory_order_relaxed);
+        }
+
         const uint64_t ringMod  = (uint64_t) p->ringFrames;
         const int srcBase   = (int) (curRead % ringMod);
-        const int firstChunk = juce::jmin ((int) wantIn,
+        const int firstChunk = juce::jmin (haveIn,
                                            p->ringFrames - srcBase);
-        const int secondChunk = (int) wantIn - firstChunk;
+        const int secondChunk = haveIn - firstChunk;
 
         std::memcpy (p->resInScratch.data(),
                      p->ring.data() + (size_t) srcBase * (size_t) chans,
@@ -2549,10 +3075,26 @@ void RecvStream::pullAndMix (float* const* out,
                     out[c][f] += src[f * chans + c];
         }
 
+        // A starved block is the one moment the buffer can be deepened for
+        // free: silence is going out anyway, so instead of letting the
+        // playout position run on through all of it, hold it back by as
+        // much as the target is still above the operating point. The
+        // operating point moves with it, so the rate loop sees no error.
+        uint64_t advance = (uint64_t) rr.input_used;
+        if (haveIn < (int) wantIn && advance > (uint64_t) haveIn)
+        {
+            const double deficit = (double) prefill - p->prefillSmoothFrames;
+            if (deficit >= 1.0)
+            {
+                const uint64_t grow = juce::jmin (advance - (uint64_t) haveIn, (uint64_t) deficit);
+                advance -= grow;
+                p->prefillSmoothFrames += (double) grow;
+            }
+        }
+
         // Advance the read pointer by what the resampler actually used,
         // not what we offered. Keeps the ring fill arithmetic exact.
-        p->readFramePos.store (curRead + (uint64_t) rr.input_used,
-                               std::memory_order_release);
+        p->readFramePos.store (curRead + advance, std::memory_order_release);
     }
 }
 

@@ -154,6 +154,19 @@ public:
     bool     isInFastMode()      const noexcept { return fastModeActive.load (std::memory_order_relaxed); }
     uint32_t getFastModeEntries() const noexcept { return fastModeEntries.load (std::memory_order_relaxed); }
 
+    // Retransmission (robust / Wi-Fi mode, driven entirely by the receiver).
+    // A receiver in robust mode sends PT_NACK packets; from the first one on
+    // the sender records what it sends in a short history and resends the
+    // packets a NACK asks for. With no such receiver connected nothing is
+    // allocated or recorded, so a wired session runs exactly as before.
+    uint64_t getRetransmittedPackets() const noexcept { return retxPackets.load (std::memory_order_relaxed); }
+    uint64_t getNacksReceived()        const noexcept { return nacksReceived.load (std::memory_order_relaxed); }
+    bool     isRetransmitActive()      const noexcept;
+
+    // Traffic class of the outbound packets (see QosClass). Applies live.
+    void     setQosClass (QosClass qos) noexcept;
+    QosClass getQosClass() const noexcept { return qosClass.load (std::memory_order_relaxed); }
+
     uint32_t getSenderUid() const noexcept { return senderUid; }
 
     // Test hook for mcfx_net_loopback_test: overwrite the outbound frame
@@ -193,6 +206,12 @@ private:
     void handleInviteAckPacket (const sockaddr_in& from, const CommonHeader& hdr,
                                 const InviteAckPayload& body) noexcept;
 
+    // NetThread: a receiver reported missing frames (or sent its keep-alive).
+    void handleNackPacket (const CommonHeader& hdr, const uint8_t* buf, int nbytes) noexcept;
+    // SendThread: resend queued NACK ranges from the history.
+    void serviceRetransmits() noexcept;
+    bool retxRecordingNow (std::uint64_t nowUs) const noexcept;
+
     static void hashPassword (const juce::String& pw, std::uint8_t out[32]) noexcept;
     bool passwordMatches (const std::uint8_t inviterHash[32]) const noexcept;
 
@@ -227,6 +246,38 @@ private:
     std::atomic<uint64_t> sentPackets    { 0 };
     std::atomic<uint64_t> sentBytes      { 0 };
     std::atomic<uint64_t> audioOverruns  { 0 };
+
+    // ---- Retransmission history ------------------------------------------
+    // Fixed-size slots, one per DATA packet sent, written by SendThread in
+    // send order (so frame counts ascend) and read back by SendThread when a
+    // NACK is serviced. Created on NetThread by the first NACK and published
+    // through the atomic pointer; freed in releaseResources() once both
+    // threads have stopped.
+    struct RetxHistory
+    {
+        int      slotBytes = 0;
+        uint64_t numSlots  = 0;
+        uint64_t written   = 0;          // total packets recorded (SendThread only)
+        std::vector<uint8_t>  data;      // numSlots * slotBytes
+        std::vector<uint32_t> count;     // first frame of the packet in each slot
+        std::vector<uint16_t> nfram;
+        std::vector<uint16_t> bytes;
+    };
+    std::unique_ptr<RetxHistory> retxHistoryOwner;
+    std::atomic<RetxHistory*>    retxHistory { nullptr };
+    // steady_clock micros of the last NACK from an Active target; recording
+    // stops a few seconds after the last robust-mode receiver goes away.
+    std::atomic<std::uint64_t>   retxLastNackUs { 0 };
+
+    struct RetxRequest { sockaddr_in to; uint32_t start; uint32_t nfram; };
+    juce::CriticalSection    retxLock;
+    std::vector<RetxRequest> retxQueue;     // NetThread -> SendThread, under retxLock
+    std::vector<RetxRequest> retxScratch;   // SendThread only
+
+    std::atomic<uint64_t> retxPackets   { 0 };
+    std::atomic<uint64_t> nacksReceived { 0 };
+
+    std::atomic<QosClass> qosClass { QosClass::Voice };
 
     // Anticipative-render detection (audio-thread state, single producer/
     // consumer). Mirrors the receiver's logic. When the host calls

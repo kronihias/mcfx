@@ -152,6 +152,28 @@ McfxSendAudioProcessorEditor::McfxSendAudioProcessorEditor (McfxSendAudioProcess
             processor.setWireFormat (static_cast<mcfx::net::SampleFormat> (id));
     };
 
+    addAndMakeVisible (qosLabel);
+    addAndMakeVisible (qosCombo);
+    qosCombo.addItem ("Voice (default)", 1 + static_cast<int> (mcfx::net::QosClass::Voice));
+    qosCombo.addItem ("Video",           1 + static_cast<int> (mcfx::net::QosClass::Video));
+    qosCombo.addItem ("Best effort",     1 + static_cast<int> (mcfx::net::QosClass::BestEffort));
+    qosCombo.setTooltip (
+        "Traffic class the audio packets are marked with (DSCP, and the\n"
+        "WMM queue on Wi-Fi).\n"
+        "Voice: highest priority, right for a wired network and for\n"
+        "    low channel counts.\n"
+        "Video: worth trying on Wi-Fi with many channels - many access\n"
+        "    points don't aggregate frames in the voice queue, which\n"
+        "    limits how much data it can carry.\n"
+        "Best effort: unmarked, like ordinary traffic.");
+    qosCombo.setSelectedId (1 + static_cast<int> (processor.getQosClass()),
+                            juce::dontSendNotification);
+    qosCombo.onChange = [this]() {
+        const int id = qosCombo.getSelectedId();
+        if (id >= 1 && id <= 3)
+            processor.setQosClass (static_cast<mcfx::net::QosClass> (id - 1));
+    };
+
     addAndMakeVisible (pwLabel);
     addAndMakeVisible (pwEditor);
     pwEditor.setPasswordCharacter ((juce_wchar) 0x2022);
@@ -256,14 +278,14 @@ McfxSendAudioProcessorEditor::McfxSendAudioProcessorEditor (McfxSendAudioProcess
     // shrinks (the meter keeps its full height at the bottom), and a couple of
     // visible rows is plenty — there are rarely many peers on a network. The
     // floor leaves room for about two rows; the default for about five.
-    constrainer.setMinimumSize (560, 540);
+    constrainer.setMinimumSize (560, 574);
     constrainer.setMaximumSize (1600, 1400);
     setResizable (true, true);
     setConstrainer (&constrainer);
     resizer = std::make_unique<juce::ResizableCornerComponent> (this, &constrainer);
     addAndMakeVisible (*resizer);
 
-    setSize (660, 620);
+    setSize (660, 654);
     rebuildUnifiedRows();
     timerCallback();
     startTimerHz (2);
@@ -476,6 +498,11 @@ void McfxSendAudioProcessorEditor::resized()
     formatCombo.setBounds (rowChansFmt.removeFromLeft (160));
     area.removeFromTop (6);
 
+    auto rowQos = area.removeFromTop (28);
+    qosLabel.setBounds (rowQos.removeFromLeft (130));
+    qosCombo.setBounds (rowQos.removeFromLeft (160));
+    area.removeFromTop (6);
+
     auto rowPw = area.removeFromTop (28);
     pwLabel.setBounds (rowPw.removeFromLeft (140));
     pwEditor.setBounds (rowPw.removeFromLeft (200));
@@ -608,6 +635,9 @@ void McfxSendAudioProcessorEditor::timerCallback()
             };
             net = fmtRate (bps) + "  " + juce::String ((int) pps) + " pkt/s"
                 + "  overruns " + juce::String (processor.getOverruns());
+            // Shown only while a receiver in Wi-Fi mode is connected.
+            if (processor.isRetransmitActive())
+                net += "  resent " + juce::String (processor.getRetransmittedPackets()) + " pkt";
         }
     }
     if (net.isEmpty()) net = "(idle)";

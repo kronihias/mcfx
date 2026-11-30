@@ -419,6 +419,118 @@ def test_sender_stall_recovers(stall_ms, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Robust (Wi-Fi) mode. The stream runs through the binary's impairment proxy
+# (--loss-pct, --net-jitter-ms, --net-stall-*, --reorder-pct), which also
+# carries the receiver's resend requests, so resends suffer the same link.
+#
+# dropout_ms / clicks are measured on the captured sine from 6 s on: total
+# length of silent 5 ms windows, and steps too large for the sine to make.
+# The first fault of a kind may still be audible — the buffer is sized from
+# what the link has shown so far — so the bounds allow for one event.
+# ---------------------------------------------------------------------------
+
+@_retry_once
+def test_robust_mode_idle_on_clean_link(tmp_path):
+    """Robust mode on a perfect link: nothing to recover, nothing resent,
+    and the stream is as clean as without it."""
+    m = run_loopback("passthrough", 12, tmp_path / "m.json", robust=1)
+    assert m["measured_fundamental_hz"] == pytest.approx(1000.0, abs=2.0)
+    assert m["underruns"] <= 2
+    assert m["gap_frames"] == 0
+    assert m["nacks_sent"] == 0, "receiver asked for resends on a clean link"
+    assert m["retx_packets"] == 0
+
+
+@_retry_once
+def test_legacy_mode_never_triggers_retransmission(tmp_path):
+    """With robust mode off the receiver must not send NACKs, so the sender
+    never allocates or records history — the wired path is unchanged, even
+    on a lossy link."""
+    m = run_loopback("wifi", 10, tmp_path / "m.json", robust=0, loss_pct=2)
+    assert m["gap_frames"] > 0, "impairment proxy dropped nothing — scenario not exercised"
+    assert m["nacks_sent"] == 0
+    assert m["nacks_received"] == 0
+    assert m["retx_packets"] == 0
+    assert m["recovered_frames"] == 0
+
+
+@_retry_once
+def test_robust_recovers_packet_loss(tmp_path):
+    """3 % random packet loss. Legacy mode zero-fills every lost packet;
+    robust mode gets nearly all of them resent before playout."""
+    m = run_loopback("wifi", 20, tmp_path / "m.json", robust=1, loss_pct=3)
+    assert m["gap_frames"] > 5000, "impairment proxy dropped too little"
+    assert m["recovered_frames"] >= 0.98 * m["gap_frames"], \
+        f"only {m['recovered_frames']} of {m['gap_frames']} lost frames recovered"
+    assert m["clicks"] <= 6, f"audible gaps despite resends: {m['clicks']} clicks"
+    assert m["dropout_ms"] <= 20
+    assert m["underruns"] <= 2
+
+
+@_retry_once
+def test_robust_accepts_reordered_packets(tmp_path):
+    """5 % of packets overtake their predecessors. Legacy mode drops every
+    overtaken packet and plays a gap; robust mode slots them in."""
+    m = run_loopback("wifi", 16, tmp_path / "m.json", robust=1,
+                     reorder_pct=5, net_jitter_ms=8)
+    assert m["gap_frames"] > 5000, "proxy reordered too little"
+    assert m["recovered_frames"] >= 0.98 * m["gap_frames"]
+    assert m["clicks"] <= 4
+    assert m["dropout_ms"] <= 20
+
+
+@_retry_once
+def test_robust_rides_through_link_stalls(tmp_path):
+    """The link freezes for 120 ms every 5 s and then delivers what it held.
+    After the first stall the buffer is sized for it; later ones must pass
+    without a dropout, and none may cost a re-buffer (underrun)."""
+    m = run_loopback("wifi", 30, tmp_path / "m.json", robust=1,
+                     net_stall_every=5, net_stall_ms=120)
+    assert m["underruns"] == 0, f"stall forced a re-buffer: {m['underruns']}"
+    assert m["jitter_ms"] >= 90, f"stalls not measured as jitter: {m['jitter_ms']} ms"
+    # Five stalls after the 6 s mark; unprotected they'd cost ~60 ms each.
+    assert m["dropout_ms"] <= 90, f"stalls still audible: {m['dropout_ms']} ms silent"
+
+
+@_retry_once
+def test_robust_recovers_dropped_bursts(tmp_path):
+    """The link drops everything for 100 ms every 5 s. Once the buffer has
+    grown past the burst length, the whole burst is resent in time."""
+    m = run_loopback("wifi", 30, tmp_path / "m.json", robust=1,
+                     net_stall_every=5, net_stall_ms=100, net_stall_drop=1)
+    assert m["underruns"] == 0
+    assert m["retx_packets"] > 0
+    assert m["recovered_frames"] >= 0.7 * m["gap_frames"], \
+        f"only {m['recovered_frames']} of {m['gap_frames']} burst frames recovered"
+    # Unprotected, the five bursts after the 6 s mark are 500 ms of silence.
+    assert m["dropout_ms"] <= 150, f"bursts still audible: {m['dropout_ms']} ms silent"
+
+
+@_retry_once
+def test_robust_beats_legacy_on_wifi_like_link(tmp_path):
+    """The default `wifi` mix (1 % bursty loss, 10 ms jitter, 80 ms stall
+    every 7 s), legacy vs robust on the same seed."""
+    legacy = run_loopback("wifi", 30, tmp_path / "l.json", robust=0)
+    robust = run_loopback("wifi", 30, tmp_path / "r.json", robust=1)
+    assert legacy["clicks"] >= 20, "scenario too mild to tell the modes apart"
+    assert robust["clicks"] <= 8, f"robust mode: {robust['clicks']} clicks"
+    assert robust["dropout_ms"] <= 100, f"robust mode: {robust['dropout_ms']} ms silent"
+    assert robust["dropout_ms"] * 5 <= legacy["dropout_ms"], \
+        f"robust {robust['dropout_ms']} ms vs legacy {legacy['dropout_ms']} ms silent"
+
+
+@pytest.mark.parametrize("stall_ms", [50, 500])
+@_retry_once
+def test_robust_sender_stall_recovers(stall_ms, tmp_path):
+    """Same as test_sender_stall_recovers with robust mode on. A stalled
+    sender slips its whole timeline, which the receiver must tell apart
+    from a network stall (where waiting is right) and re-align to."""
+    m = run_loopback("stall", 18, tmp_path / "m.json", stall_ms=stall_ms, robust=1)
+    assert m["underruns"] <= 5, f"underrun cascade after stall: {m['underruns']}"
+    _assert_tail_audio(m, hz_tol=15.0)
+
+
+# ---------------------------------------------------------------------------
 # Soak — env-gated; only runs when explicitly requested.
 # ---------------------------------------------------------------------------
 

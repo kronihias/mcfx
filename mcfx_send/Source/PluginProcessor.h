@@ -78,6 +78,11 @@ public:
     void setWireFormat (mcfx::net::SampleFormat fmt) { stream.setWireFormat (fmt); }
     mcfx::net::SampleFormat getWireFormat() const noexcept { return stream.getWireFormat(); }
 
+    // Traffic class the stream's packets are marked with (Wi-Fi WMM queue /
+    // DSCP). Voice is the default.
+    void setQosClass (mcfx::net::QosClass q) { stream.setQosClass (q); }
+    mcfx::net::QosClass getQosClass() const noexcept { return stream.getQosClass(); }
+
     // How many channels to put on the wire. The audio thread caps to this
     // count regardless of how many channels the input bus actually has,
     // and the sender-side packet headers reflect this cap (so the
@@ -126,6 +131,8 @@ public:
     uint64_t getSentPackets() const noexcept { return stream.getSentPackets(); }
     uint64_t getSentBytes()   const noexcept { return stream.getSentBytes();   }
     uint64_t getOverruns()    const noexcept { return stream.getOverruns();    }
+    uint64_t getRetransmittedPackets() const noexcept { return stream.getRetransmittedPackets(); }
+    bool     isRetransmitActive()      const noexcept { return stream.isRetransmitActive(); }
     bool     isInFastMode()   const noexcept { return stream.isInFastMode();   }
     uint32_t getFastModeEntries() const noexcept { return stream.getFastModeEntries(); }
     uint32_t getSenderUid()   const noexcept { return stream.getSenderUid();   }

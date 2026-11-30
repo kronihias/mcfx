@@ -74,6 +74,10 @@ Direct IP tab.
   the receiver waits for before starting playback for a peer. Adaptive
   auto-extra adds on top per-peer in response to actual loss; the
   per-peer status line shows the current effective value.
+- **Wi-Fi mode (robust)** — toggle, off by default, persisted. For Wi-Fi
+  and other lossy or bursty links; trades latency for reliability. See
+  [Wi-Fi mode](#wi-fi-mode-robust) below. Leave it off on a wired
+  network.
 - **Password** — gates inbound INVITEs and is sent in our outbound
   INVITEs. Empty = no auth. Persisted.
 - **Auto-reconnect** — toggle, persisted. Senders that were connected at
@@ -104,6 +108,8 @@ Direct IP tab.
 - **Network** line — per peer: rate (B/s), packet rate (pps), current
   effective jitter buffer, total estimated one-way latency
   (`lat ~Xms`), ring fill, and counters for gap, underrun, reorderDrop.
+  In Wi-Fi mode also the measured jitter (`jit`), and the frames
+  recovered (`recov`), lost (`lost`) and waited for (`wait`).
 - **Audio meters** — per-channel output level meters along the bottom.
 
 ## Latency
@@ -136,6 +142,58 @@ frame target (never below one sender period):
 
 Fast to react, deliberately slow to give latency back: one bump keeps the
 buffer larger for a long while, on the assumption the cause recurs.
+
+## Wi-Fi mode (robust)
+
+Off by default, and with it off none of the following runs — the
+receiver behaves exactly as described above. Switched on, it changes
+four things, all on the receiver; the sender only answers requests.
+
+**Lost packets are requested again.** A gap in the frame count is
+zero-filled as before, but also recorded as a *hole*. The receiver sends
+a `NACK` listing the missing frame ranges at once, and again after 15 ms,
+then at 1.5× longer intervals (up to 10 attempts), for as long as playout
+hasn't reached the hole. The sender resends the original packets from a
+0.7 s history. A resent packet is written into the ring at its own
+position, behind the write pointer.
+
+**Late and reordered packets are used.** The same path takes any packet
+that arrives after a later one, as long as it fills a recorded hole that
+is still ahead of the playout position (plus a guard of ~2.5 host blocks,
+so the network thread never writes where the audio thread is reading).
+Without Wi-Fi mode such a packet is dropped and counted as `reorderDrop`.
+
+**The buffer is sized from the link.** Every packet carries the sender's
+send time; arrival time minus send time, relative to its recent minimum,
+is how late that packet was. The largest lateness over the last ~30 s is
+the jitter estimate (`jit`). The buffer target is
+
+    max (jitter floor, 1.5 × jitter + 40 ms),   within 60 … 300 ms
+
+plus `autoExtra` as before. The 40 ms is what gives a resend time to
+arrive. A burst that is *dropped* rather than delayed doesn't show up as
+jitter, so when a hole reaches playout unfilled the buffer is also raised
+to that burst's length plus 40 ms. The buffer deepens over ~10 s (up to
+about 1 % of pitch for a few seconds per 100 ms of growth) and gives
+latency back as slowly as without Wi-Fi mode.
+
+**A network stall doesn't cost a re-buffer.** When the ring runs dry the
+playout position keeps running and silence goes out, so when the link
+delivers again the stream continues in place, at the same latency, with
+no priming and no mute. The audio for the silent stretch is behind the
+playout position by then and is discarded. If the target is above the
+current depth, the silence is also used to deepen the buffer at no extra
+cost. Two cases still fall back to a full re-align: packets that keep
+arriving *behind* the playout position for 60 ms (the sender's own host
+stalled, so its whole timeline slipped), and 400 ms with nothing at all.
+
+What to expect: the first fault of a kind can still be audible, because
+the buffer is sized from what the link has shown so far. Latency is the
+price — typically 60–200 ms where the plain floor would be 25.
+
+Resending needs a sender that advertises it (a flag in its DESC/DATA
+packets). With an older sender the network line shows `no-resend`; late
+packets, the jitter-sized buffer and stall handling still apply.
 
 ## Adaptive sample-rate conversion
 
@@ -235,6 +293,6 @@ encryption.
 
 ## What's *not* in v1
 
-Same omissions as mcfx_send: no Opus, no NACK, no NAT traversal, no
+Same omissions as mcfx_send: no Opus, no forward error correction, no NAT traversal, no
 encryption, no IPv6, no periodic STATUS packets.
 See [mcfx_send/README.md](../mcfx_send/README.md) for the rationale.

@@ -63,6 +63,14 @@ LAN-first, defined in
 - INVITE / UNINVITE / INVITE_ACK: control packets for the handshake. The
   INVITE carries the inviter's listening UDP port and a SHA-256 hash of
   the inviter's password.
+- NACK: sent by a receiver in Wi-Fi mode. Lists up to 32 missing frame
+  ranges; with none it is a once-a-second keep-alive. See
+  [Retransmission](#retransmission).
+
+Header flags: `0x01` last packet of a period, `0x04` (DESC/DATA) this
+sender answers NACKs, `0x08` (DATA) this packet is a resend. NACK and
+the two newer flags are additive — the magic is unchanged, and a peer
+that predates them ignores them.
 
 Little-endian on the wire (we run on x86/ARM only).
 
@@ -108,6 +116,12 @@ the audio. Encryption is out of scope for v1.
   whatever the bus exposes.
 - **Format** — PCM 16 / 24 / 32-bit float. Live; takes effect on the
   next packet without restarting the SendThread or socket.
+- **Network priority** — traffic class the packets are marked with:
+  Voice (default, DSCP EF / WMM AC_VO), Video (AF41 / AC_VI) or Best
+  effort (unmarked). Live, persisted. Video is worth trying on Wi-Fi with
+  many channels: many access points don't aggregate frames in the voice
+  queue, which limits how much data it carries. Whether it helps depends
+  on the access point, so compare on your own link.
 - **Password** — gates inbound INVITEs and is sent in our outbound
   INVITEs. Empty = no auth. Persisted.
 - **Auto-reconnect** — toggle, persisted. See below.
@@ -126,7 +140,9 @@ the audio. Encryption is out of scope for v1.
 - **Direct IP** tab — type a receiver's IP and listening UDP port to
   connect manually (no discovery required). The resulting connection
   shows up in the same unified list with a "(direct)" host label.
-- **Network** line — bytes/sec, packets/sec, audio-thread overrun count.
+- **Network** line — bytes/sec, packets/sec, audio-thread overrun count,
+  and the number of packets resent while a Wi-Fi-mode receiver is
+  connected.
 - **Audio meters** — per-channel input level meters along the bottom.
 
 ## Auto-reconnect
@@ -148,6 +164,21 @@ re-issues the connect for up to 60 s:
 
 Any user click on Connect / Disconnect cancels the whole armed set — the
 user is now driving.
+
+## Retransmission
+
+Driven entirely by the receiver's
+[Wi-Fi mode](../mcfx_receive/README.md#wi-fi-mode-robust); there is no
+setting on the sender. The first NACK from an active target makes the
+sender allocate a history of the last 0.7 s of DATA packets and start
+recording into it. A NACK's frame ranges are queued for the SendThread,
+which resends the matching packets (flagged as resends, oldest first,
+at most 96 per pass) after the live audio for that period. Resends go
+only to the address on file for the target whose UID sent the NACK.
+
+Recording stops 5 s after the last NACK or keep-alive. With no
+Wi-Fi-mode receiver connected nothing is allocated or copied, so a wired
+session sends exactly what it always did.
 
 ## Latency
 
@@ -182,8 +213,9 @@ components.
 
 - No Opus codec. The sonolink Opus path was the source of every codec-
   side bug we hit; PCM-only first, Opus is deferred to v2.
-- No NACK / packet-resend. If you need redundancy, pick a higher-rate
-  format and accept the bandwidth.
+- No forward error correction. Lost packets are resent on request when
+  the receiver runs in Wi-Fi mode (see Retransmission); otherwise a lost
+  packet is a gap.
 - No NAT traversal, no encryption, no IPv6. LAN-first.
 - No periodic STATUS packets — the receiver-reported numbers a sender
   holds per target reflect the receiver's settings AT INVITE TIME and go

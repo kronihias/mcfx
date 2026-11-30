@@ -80,6 +80,7 @@ private:
     // --- Settings rows --------------------------------------------------
     juce::Label  jitterLabel { {}, "Jitter floor (ms):" };
     juce::Slider jitterSlider;
+    juce::ToggleButton robustToggle { "Wi-Fi mode (robust)" };
 
     juce::Label    pwLabel { {}, "Password (optional):" };
     juce::TextEditor pwEditor;

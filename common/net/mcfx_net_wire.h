@@ -51,6 +51,7 @@ enum PacketType : std::uint8_t
     PT_INVITE     = 3,   // peer → us: please add me to your target list
     PT_UNINVITE   = 4,   // peer → us: stop sending to me
     PT_INVITE_ACK = 5,   // us → peer: invite outcome
+    PT_NACK       = 6,   // receiver → sender: please resend these frame ranges
 };
 
 enum InviteAckReason : std::uint8_t
@@ -83,6 +84,8 @@ enum HeaderFlags : std::uint8_t
 {
     HF_LAST_OF_PERIOD = 0x01, // this is the last data packet for this period
     HF_MULTICAST_HINT = 0x02, // sender is broadcasting on a multicast group
+    HF_RETX_CAPABLE   = 0x04, // DESC/DATA: sender answers PT_NACK (keeps a history)
+    HF_RETRANSMIT     = 0x08, // DATA: this is a resend, not the original transmission
 };
 
 // 16-byte common header. Identical layout for ADESC and ADATA — payload
@@ -172,7 +175,32 @@ struct InviteAckPayload
     std::uint32_t receiver_period;      // ditto, in frames
 };
 static_assert (sizeof (InviteAckPayload) == 12, "InviteAckPayload size mismatch");
+
+// PT_NACK — sent by a receiver in robust (Wi-Fi) mode. Lists frame ranges it
+// is missing; the sender resends the original DATA packets covering them from
+// its history, flagged HF_RETRANSMIT. With nranges == 0 it is a keep-alive
+// that tells the sender to keep recording history for this receiver. Senders
+// that predate it ignore the packet type, and receivers only send it to
+// senders that set HF_RETX_CAPABLE, so the packet is purely additive.
+// CommonHeader.sender is the receiver's UID; the sender resends to the target
+// it has on file for that UID, never to an address named in the packet.
+struct NackPayload
+{
+    std::uint16_t nranges;              // NackRange entries that follow
+    std::uint16_t reserved;             // 0
+};
+static_assert (sizeof (NackPayload) == 4, "NackPayload size mismatch");
+
+struct NackRange
+{
+    std::uint32_t start;                // first missing frame (wire count)
+    std::uint32_t nfram;                // number of missing frames
+};
+static_assert (sizeof (NackRange) == 8, "NackRange size mismatch");
 #pragma pack(pop)
+
+inline constexpr int kMaxNackRanges   = 32;
+inline constexpr int kNackHeaderBytes = sizeof (CommonHeader) + sizeof (NackPayload);
 
 inline constexpr int kHeaderBytes        = sizeof (CommonHeader);
 inline constexpr int kDescTotalBytes     = sizeof (CommonHeader) + sizeof (DescPayload);

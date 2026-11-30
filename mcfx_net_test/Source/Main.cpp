@@ -31,6 +31,20 @@
     counter_rewind 18 s    sender frame counter jumps back to 0 mid-stream
     counter_wrap   18 s    sender frame counter wraps 2^32 mid-stream
     soak          14400 s  hours-long matched-rate run
+    wifi           30 s    lossy / jittery / stalling link (see --robust)
+
+  Network impairment (any scenario; routes the stream through an in-process
+  UDP proxy that mistreats it the way a Wi-Fi link does):
+    --loss-pct P         drop P % of packets (each drop starts a loss burst)
+    --loss-burst-ms B    mean length of a loss burst; 0 = single packets
+    --net-jitter-ms J    delay each packet by a random 0..J ms, order kept
+    --reorder-pct P      let P % of packets overtake the ones before them
+    --net-stall-every S  every S seconds the link freezes ...
+    --net-stall-ms M     ... for M ms, then delivers everything it held
+    --net-stall-drop 1   ... or drops what it held instead
+    --seed N             RNG seed (default 1)
+    --robust 1           receiver in robust (Wi-Fi) mode
+    --jitter-floor-ms N  receiver jitter floor
 
   Pacing: every audio block is scheduled by `std::chrono::steady_clock`
   + `sleep_until`. The "sender clock" thread mirrors the sender plugin's
@@ -66,7 +80,9 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -113,6 +129,22 @@ struct Options
     // Report tail_* metrics: is the end of the run still carrying audio?
     // Needs captureSeconds >= durationSec.
     bool         tailCheck      = false;
+    // Network impairment + receiver mode (see the file header).
+    double       lossPct        = 0.0;
+    double       lossBurstMs    = 0.0;
+    double       netJitterMs    = 0.0;
+    double       reorderPct     = 0.0;
+    double       netStallEvery  = 0.0;
+    double       netStallMs     = 0.0;
+    int          netStallDrop   = 0;
+    int          seed           = 1;
+    int          robust         = 0;
+    int          jitterFloorMs  = -1;     // -1 = leave the default
+    bool impaired() const
+    {
+        return lossPct > 0.0 || netJitterMs > 0.0 || reorderPct > 0.0
+            || (netStallEvery > 0.0 && netStallMs > 0.0);
+    }
     juce::String metricsOut    = {};
     bool         verbose       = false;
 
@@ -153,6 +185,16 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--stall-ms")        { if (! need (++i)) return false; o.stallMs = std::atof (argv[i]); }
         else if (a == "--rewind-at")       { if (! need (++i)) return false; o.rewindAtSec = std::atof (argv[i]); }
         else if (a == "--counter-start")   { if (! need (++i)) return false; o.counterStart = std::atof (argv[i]); }
+        else if (a == "--loss-pct")        { if (! need (++i)) return false; o.lossPct = std::atof (argv[i]); }
+        else if (a == "--loss-burst-ms")   { if (! need (++i)) return false; o.lossBurstMs = std::atof (argv[i]); }
+        else if (a == "--net-jitter-ms")   { if (! need (++i)) return false; o.netJitterMs = std::atof (argv[i]); }
+        else if (a == "--reorder-pct")     { if (! need (++i)) return false; o.reorderPct = std::atof (argv[i]); }
+        else if (a == "--net-stall-every") { if (! need (++i)) return false; o.netStallEvery = std::atof (argv[i]); }
+        else if (a == "--net-stall-ms")    { if (! need (++i)) return false; o.netStallMs = std::atof (argv[i]); }
+        else if (a == "--net-stall-drop")  { if (! need (++i)) return false; o.netStallDrop = std::atoi (argv[i]); }
+        else if (a == "--seed")            { if (! need (++i)) return false; o.seed = std::atoi (argv[i]); }
+        else if (a == "--robust")          { if (! need (++i)) return false; o.robust = std::atoi (argv[i]); }
+        else if (a == "--jitter-floor-ms") { if (! need (++i)) return false; o.jitterFloorMs = std::atoi (argv[i]); }
         else if (a == "--metrics-out")     { if (! need (++i)) return false; o.metricsOut = argv[i]; }
         else if (a == "-v" || a == "--verbose") { o.verbose = true; }
         else if (a == "-h" || a == "--help")
@@ -205,6 +247,149 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Impairment proxy. Sits between the two streams on loopback: the sender is
+// pointed at the proxy's port instead of the receiver's, and the proxy
+// forwards in both directions, mistreating packets on the way. The receiver
+// therefore sees the proxy as the stream's source and sends its NACKs there
+// too, so resends and resend requests suffer the same link as the audio.
+//
+// The INVITE handshake is passed through untouched: connection setup isn't
+// what these scenarios measure, and a lost INVITE would only add a random
+// one-second delay to the start of the run.
+// ---------------------------------------------------------------------------
+class ImpairProxy
+{
+public:
+    ImpairProxy (const Options& o, int receiverPort)
+        : opts (o), recvPort (receiverPort), rng ((uint32_t) o.seed) {}
+
+    ~ImpairProxy() { stop(); }
+
+    bool start()
+    {
+        if (! sock.bindToPort (0, "127.0.0.1")) return false;
+        running.store (true);
+        thread = std::thread ([this] { run(); });
+        return true;
+    }
+
+    void stop()
+    {
+        if (! running.exchange (false)) return;
+        if (thread.joinable()) thread.join();
+    }
+
+    int getPort() const { return sock.getBoundPort(); }
+
+    std::atomic<uint64_t> forwarded { 0 }, dropped { 0 };
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Held { std::vector<uint8_t> bytes; int destPort; };
+
+    double uniform() { return std::uniform_real_distribution<double> (0.0, 1.0) (rng); }
+
+    void run()
+    {
+        const auto t0 = Clock::now();
+        auto secSince = [&] { return std::chrono::duration<double> (Clock::now() - t0).count(); };
+
+        std::multimap<double, Held> queue;      // release time -> packet
+        double lastRelease[2] = { 0.0, 0.0 };   // per direction, keeps order
+        double lossUntil[2]   = { -1.0, -1.0 };
+        double nextStallAt    = opts.netStallEvery > 0.0 ? opts.netStallEvery : 1.0e300;
+        double stallUntil     = -1.0;
+        uint8_t buf[2048];
+
+        while (running.load())
+        {
+            if (sock.waitUntilReady (true, 1) > 0)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    juce::String fromHost; int fromPort = 0;
+                    const int n = sock.read (buf, (int) sizeof (buf), false, fromHost, fromPort);
+                    if (n <= 0) break;
+
+                    const bool upstream = (fromPort == recvPort);   // receiver -> sender
+                    if (! upstream) senderPort = fromPort;
+                    const int destPort = upstream ? senderPort : recvPort;
+                    if (destPort <= 0) continue;
+                    const int dir = upstream ? 1 : 0;
+                    const double now = secSince();
+
+                    const uint8_t ptype = (n > 4) ? buf[4] : 0;
+                    const bool handshake = (ptype == PT_INVITE || ptype == PT_UNINVITE
+                                            || ptype == PT_INVITE_ACK);
+                    double release = now;
+                    if (! handshake)
+                    {
+                        // Link stall: nothing gets through until it ends.
+                        if (now >= nextStallAt)
+                        {
+                            stallUntil  = now + opts.netStallMs * 1e-3;
+                            nextStallAt = now + opts.netStallEvery;
+                        }
+                        if (now < stallUntil && opts.netStallDrop)
+                        {
+                            dropped.fetch_add (1);
+                            continue;
+                        }
+
+                        // Loss, optionally in bursts.
+                        if (now < lossUntil[dir])
+                        {
+                            dropped.fetch_add (1);
+                            continue;
+                        }
+                        if (opts.lossPct > 0.0 && uniform() < opts.lossPct * 0.01)
+                        {
+                            if (opts.lossBurstMs > 0.0)
+                                lossUntil[dir] = now - std::log (juce::jmax (1e-9, uniform()))
+                                                       * opts.lossBurstMs * 1e-3;
+                            dropped.fetch_add (1);
+                            continue;
+                        }
+
+                        if (opts.netJitterMs > 0.0)
+                            release = now + uniform() * opts.netJitterMs * 1e-3;
+                        if (now < stallUntil)
+                            release = juce::jmax (release, stallUntil);
+                        // A wireless link delays packets but rarely swaps
+                        // them: later packets queue behind earlier ones.
+                        const bool overtake = opts.reorderPct > 0.0
+                                              && uniform() < opts.reorderPct * 0.01;
+                        if (! overtake)
+                        {
+                            release = juce::jmax (release, lastRelease[dir]);
+                            lastRelease[dir] = release;
+                        }
+                    }
+                    queue.emplace (release, Held { std::vector<uint8_t> (buf, buf + n), destPort });
+                }
+            }
+
+            const double now = secSince();
+            while (! queue.empty() && queue.begin()->first <= now)
+            {
+                auto& h = queue.begin()->second;
+                sock.write ("127.0.0.1", h.destPort, h.bytes.data(), (int) h.bytes.size());
+                forwarded.fetch_add (1);
+                queue.erase (queue.begin());
+            }
+        }
+    }
+
+    const Options& opts;
+    const int recvPort;
+    int senderPort = 0;
+    std::mt19937 rng;
+    juce::DatagramSocket sock;
+    std::atomic<bool> running { false };
+    std::thread thread;
+};
+
+// ---------------------------------------------------------------------------
 // Scope for the test driver. Owns both streams + paced threads + capture.
 // ---------------------------------------------------------------------------
 struct Driver
@@ -213,6 +398,7 @@ struct Driver
 
     SendStream send;
     RecvStream recv;
+    std::unique_ptr<ImpairProxy> proxy;
 
     // Capture buffer: one row per receiver channel, raw concatenated.
     // Used by passthrough fidelity tests; we don't need to buffer the
@@ -243,6 +429,10 @@ struct Driver
     uint64_t finalGapFrames       = 0;
     uint64_t finalDroppedReorder  = 0;
     uint64_t finalStreamRestarts  = 0;
+    uint64_t finalRecovered = 0, finalLost = 0, finalStarved = 0, finalNacksSent = 0;
+    uint64_t finalRetxPackets = 0, finalNacksReceived = 0;
+    int      finalJitterMs = 0, finalEffectiveBufMs = 0, finalAutoExtraMs = 0;
+    int      finalLatencyMs = 0;
     uint32_t finalFastModeEntries = 0;
     bool     finalFastModeActive  = false;
     int      finalFillFrames      = 0;
@@ -268,10 +458,22 @@ struct Driver
         send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
                             opts.channels, SF_FLOAT32);
 
+        if (opts.jitterFloorMs >= 0) recv.setJitterFloorMs (opts.jitterFloorMs);
+        recv.setRobustMode (opts.robust != 0);
+
+        // With impairment requested, the stream goes through the proxy.
+        int targetPort = recvPort;
+        if (opts.impaired())
+        {
+            proxy = std::make_unique<ImpairProxy> (opts, recvPort);
+            if (! proxy->start()) { errorMsg = "impairment proxy bind failed"; return false; }
+            targetPort = proxy->getPort();
+        }
+
         // Direct-IP: tell the sender to push to the receiver's bound port.
         // Pass the receiver's wireUid up front so the rate-loop has a
         // chance to pair correctly from the start.
-        send.addTarget ("127.0.0.1", recvPort, recv.getReceiverUid());
+        send.addTarget ("127.0.0.1", targetPort, recv.getReceiverUid());
 
         if (opts.counterStart >= 0.0)
             send.setFrameCounterForTesting ((uint32_t) opts.counterStart);
@@ -289,6 +491,46 @@ struct Driver
     {
         send.releaseResources();
         recv.releaseResources();
+        if (proxy) proxy->stop();
+    }
+
+    // Audible damage in the captured output of one channel, from `skipSec`
+    // on. The test signal is a steady 0.5-amplitude sine, so:
+    //   dropoutMs — total length of 5 ms windows whose RMS fell below 0.1
+    //               (silence: a lost packet, a starved block, a re-prime).
+    //   clicks    — sample-to-sample steps larger than the sine can make
+    //               (0.065 per sample at 1 kHz / 48 kHz), i.e. the edges of
+    //               zero-filled gaps and of skips. Steps within 1 ms of
+    //               each other count once.
+    void measureDamage (int channel, double skipSec, double& dropoutMs, int& clicks) const
+    {
+        dropoutMs = -1.0; clicks = -1;
+        if (channel < 0 || channel >= (int) capture.size()) return;
+        const int sr   = (int) opts.recvSampleRate;
+        const int skip = (int) (skipSec * sr);
+        if (captureFramesNow - skip < sr) return;
+        const float* x = capture[(size_t) channel].data();
+
+        const int win = juce::jmax (1, sr / 200);
+        int silentWindows = 0;
+        for (int i = skip; i + win <= captureFramesNow; i += win)
+        {
+            double acc = 0.0;
+            for (int k = 0; k < win; ++k) acc += (double) x[i + k] * (double) x[i + k];
+            if (std::sqrt (acc / win) < 0.1) ++silentWindows;
+        }
+        dropoutMs = silentWindows * 1000.0 * win / sr;
+
+        const double freq    = 1000.0 + 100.0 * channel;
+        const float  maxStep = (float) (3.0 * 0.5 * 2.0 * M_PI * freq / sr);
+        clicks = 0;
+        int lastClick = -sr;
+        for (int i = skip + 1; i < captureFramesNow; ++i)
+            if (std::abs (x[i] - x[i - 1]) > maxStep)
+            {
+                if (i - lastClick > sr / 1000) ++clicks;
+                lastClick = i;
+            }
     }
 
     // Sender clock thread: paces SendStream::pushAudioBlock at
@@ -523,7 +765,17 @@ struct Driver
             finalGapFrames   = p.gapFrames;
             finalDroppedReorder = p.droppedReorder;
             finalStreamRestarts = p.streamRestarts;
+            finalRecovered      = p.recoveredFrames;
+            finalLost           = p.lostFrames;
+            finalStarved        = p.starvedFrames;
+            finalNacksSent      = p.nacksSent;
+            finalJitterMs       = p.jitterMs;
+            finalEffectiveBufMs = p.effectiveBufMs;
+            finalAutoExtraMs    = p.autoExtraMs;
+            finalLatencyMs      = p.totalLatencyMs;
         }
+        finalRetxPackets   = send.getRetransmittedPackets();
+        finalNacksReceived = send.getNacksReceived();
         finalSentPackets   = send.getSentPackets();
         finalAudioOverruns = send.getOverruns();
         finalFastModeEntries = send.getFastModeEntries();
@@ -803,6 +1055,23 @@ void scn_counter_wrap (Options& o)
     if (o.counterStart < 0.0)
         o.counterStart = 4294967296.0 - 6.0 * o.senderSampleRate;
 }
+void scn_wifi (Options& o)
+{
+    // A Wi-Fi-like link: steady jitter, scattered loss in short bursts, and
+    // a periodic stall (channel scan, power save, roam) after which the
+    // access point delivers what it held. Whatever the caller set explicitly
+    // wins; run it with --robust 0 and --robust 1 to compare.
+    if (o.durationSec <= 0.0)  o.durationSec = 30.0;
+    if (o.captureSeconds < o.durationSec) o.captureSeconds = o.durationSec;
+    if (! o.impaired())
+    {
+        o.lossPct       = 1.0;
+        o.lossBurstMs   = 3.0;
+        o.netJitterMs   = 10.0;
+        o.netStallEvery = 7.0;
+        o.netStallMs    = 80.0;
+    }
+}
 void scn_soak (Options& o)
 {
     if (o.durationSec <= 0.0) o.durationSec = 14400.0;  // 4 hours
@@ -825,6 +1094,7 @@ const Scenario kScenarios[] = {
     { "bunch_fast_mode",scn_bunch_fast_mode,"12 s pre-render burst then bunched blocks" },
     { "counter_rewind", scn_counter_rewind, "18 s with frame counter reset at 6 s" },
     { "counter_wrap",   scn_counter_wrap,   "18 s with 32-bit frame counter wrap at ~6 s" },
+    { "wifi",           scn_wifi,           "30 s lossy / jittery / stalling link" },
     { "soak",           scn_soak,           "4 h matched-rate soak" },
 };
 
@@ -841,7 +1111,8 @@ const Scenario* findScenario (const juce::String& name)
 // ---------------------------------------------------------------------------
 void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
                        const std::vector<double>& fundHzWindows,
-                       double tailRmsCh0 = -1.0, double tailHzCh0 = -1.0)
+                       double tailRmsCh0 = -1.0, double tailHzCh0 = -1.0,
+                       double dropoutMs = -1.0, int clicks = -1)
 {
     if (d.opts.metricsOut.isEmpty()) return;
 
@@ -883,6 +1154,24 @@ void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
     // -1 when the scenario doesn't request a tail check.
     root->setProperty ("tail_rms_ch0",         tailRmsCh0);
     root->setProperty ("tail_fundamental_hz",  tailHzCh0);
+
+    // Robust-mode / impairment metrics. dropout_ms and clicks are -1 unless
+    // the run was impaired (they need the whole run captured).
+    root->setProperty ("robust",               d.opts.robust != 0);
+    root->setProperty ("dropout_ms",           dropoutMs);
+    root->setProperty ("clicks",               clicks);
+    root->setProperty ("recovered_frames",     (juce::int64) d.finalRecovered);
+    root->setProperty ("lost_frames",          (juce::int64) d.finalLost);
+    root->setProperty ("starved_frames",       (juce::int64) d.finalStarved);
+    root->setProperty ("nacks_sent",           (juce::int64) d.finalNacksSent);
+    root->setProperty ("nacks_received",       (juce::int64) d.finalNacksReceived);
+    root->setProperty ("retx_packets",         (juce::int64) d.finalRetxPackets);
+    root->setProperty ("jitter_ms",            d.finalJitterMs);
+    root->setProperty ("effective_buf_ms",     d.finalEffectiveBufMs);
+    root->setProperty ("auto_extra_ms",        d.finalAutoExtraMs);
+    root->setProperty ("latency_ms",           d.finalLatencyMs);
+    root->setProperty ("proxy_dropped",        (juce::int64) (d.proxy ? d.proxy->dropped.load() : 0));
+    root->setProperty ("proxy_forwarded",      (juce::int64) (d.proxy ? d.proxy->forwarded.load() : 0));
 
     // Per-window fundamental frequency (channel 0) for the long-term
     // pitch-stability test. Empty for scenarios that don't request it.
@@ -986,6 +1275,9 @@ int main (int argc, char** argv)
         return 2;
     }
     scenario->config (opts);
+    // Damage is measured over the whole run, so all of it has to be captured.
+    if (opts.impaired() && opts.captureSeconds < opts.durationSec)
+        opts.captureSeconds = opts.durationSec;
 
     std::cerr << "mcfx_net_loopback_test scenario=" << opts.scenario.toStdString()
               << " duration=" << opts.durationSec << "s"
@@ -1031,6 +1323,12 @@ int main (int argc, char** argv)
             tailHzCh0 = d.measurePreciseHzAt (0, d.captureFramesNow - kTailN, kTailN);
     }
 
+    // Audible damage, skipping the first 6 s (priming, lock-in mute, and the
+    // robust-mode buffer target settling on the measured jitter).
+    double dropoutMs = -1.0; int clicks = -1;
+    if (opts.impaired())
+        d.measureDamage (0, 6.0, dropoutMs, clicks);
+
     d.teardown();
 
     std::cerr << "DONE underruns=" << d.finalUnderruns
@@ -1046,7 +1344,23 @@ int main (int argc, char** argv)
               << " tailRms=" << tailRmsCh0
               << " tailHz=" << tailHzCh0
               << "\n";
+    if (opts.impaired() || opts.robust)
+        std::cerr << "NET robust=" << opts.robust
+                  << " dropoutMs=" << dropoutMs
+                  << " clicks=" << clicks
+                  << " gapFrames=" << d.finalGapFrames
+                  << " recovered=" << d.finalRecovered
+                  << " lost=" << d.finalLost
+                  << " starved=" << d.finalStarved
+                  << " nacks=" << d.finalNacksSent
+                  << " retxPkts=" << d.finalRetxPackets
+                  << " jitterMs=" << d.finalJitterMs
+                  << " bufMs=" << d.finalEffectiveBufMs
+                  << " (+" << d.finalAutoExtraMs << ")"
+                  << " latencyMs=" << d.finalLatencyMs
+                  << " proxyDropped=" << (d.proxy ? d.proxy->dropped.load() : 0)
+                  << "\n";
 
-    writeMetricsJson (d, measuredHz, fundHzWindows, tailRmsCh0, tailHzCh0);
+    writeMetricsJson (d, measuredHz, fundHzWindows, tailRmsCh0, tailHzCh0, dropoutMs, clicks);
     return 0;
 }

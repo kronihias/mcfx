@@ -38,6 +38,23 @@ constexpr int    kInviteDeadlineMs    = 5000;
 constexpr int    kRejectKeepMs        = 30000;
 constexpr int    kMaxTargets          = 16;
 
+// Retransmission history depth. Has to cover the deepest jitter buffer a
+// receiver can run (500 ms) plus the NACK round trip.
+constexpr double kRetxHistorySec      = 0.7;
+// Keep recording this long after the last NACK / keep-alive.
+constexpr std::uint64_t kRetxIdleUs   = 5'000'000;
+constexpr size_t kRetxQueueMax        = 256;
+// Resends per SendThread pass, so a large request can't starve live audio
+// or flood the link in one burst. The receiver re-asks for what is left.
+constexpr int    kRetxBudgetPerPass   = 96;
+
+inline std::uint64_t steadyNowUs() noexcept
+{
+    return static_cast<std::uint64_t> (
+        std::chrono::duration_cast<std::chrono::microseconds> (
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 // ---------------------------------------------------------------------------
 
 class SendStream::SendThread : public juce::Thread
@@ -112,6 +129,9 @@ public:
                 owner.sendPeriodFromFifoToAllActive();
                 framesSentTotal += (uint64_t) owner.ringBlockSize;
             }
+
+            // After the live audio: resend what receivers reported missing.
+            owner.serviceRetransmits();
 
             if (now - lastDescTime > 100.0)
             {
@@ -198,6 +218,11 @@ public:
                     std::memcpy (&body, buf + sizeof (CommonHeader), sizeof (body));
                     owner.handleInviteAckPacket (from, hdr, body);
                 }
+                else if (hdr.ptype == PT_NACK
+                         && (int) nbytes >= kNackHeaderBytes)
+                {
+                    owner.handleNackPacket (hdr, buf, (int) nbytes);
+                }
                 // Anything else (DESC/DATA from a stray sender, garbage):
                 // silently drop. We only care about control packets here.
             }
@@ -267,8 +292,13 @@ void SendStream::prepareToPlay (double sampleRate, int blockSize,
 
         const auto rawHandle = socket->getRawSocketHandle();
         tuneKernelUdpBuffers (rawHandle, "mcfx_send");
-        applyAudioQos (rawHandle, "mcfx_send");
+        applyAudioQos (rawHandle, "mcfx_send", qosClass.load (std::memory_order_relaxed));
     }
+
+    retxQueue.clear();
+    retxQueue.reserve (kRetxQueueMax);
+    retxScratch.clear();
+    retxScratch.reserve (kRetxQueueMax);
 
     // nextSeq and absoluteFrame deliberately survive a re-prepare. The
     // receiver keys this stream by senderUid, which is fixed for the
@@ -328,6 +358,31 @@ void SendStream::releaseResources()
     ringBuffer.clear();
     drainBuffer.clear();
     netBuffer.clear();
+
+    // Both threads are stopped: nobody else holds the history.
+    retxHistory.store (nullptr, std::memory_order_release);
+    retxHistoryOwner.reset();
+    retxLastNackUs.store (0, std::memory_order_relaxed);
+}
+
+void SendStream::setQosClass (QosClass qos) noexcept
+{
+    qosClass.store (qos, std::memory_order_relaxed);
+    const juce::ScopedLock sl (reconfigLock);
+    if (socketBound && socket)
+        applyAudioQos (socket->getRawSocketHandle(), "mcfx_send", qos);
+}
+
+bool SendStream::retxRecordingNow (std::uint64_t nowUs) const noexcept
+{
+    const auto last = retxLastNackUs.load (std::memory_order_relaxed);
+    return last != 0 && nowUs - last < kRetxIdleUs;
+}
+
+bool SendStream::isRetransmitActive() const noexcept
+{
+    return retxHistory.load (std::memory_order_acquire) != nullptr
+        && retxRecordingNow (steadyNowUs());
 }
 
 // ---------------------------------------------------------------------------
@@ -697,7 +752,7 @@ void SendStream::sendDescriptorTo (const sockaddr_in& addr) noexcept
 
     std::memcpy (hdr->magic, kMagic, sizeof (kMagic));
     hdr->ptype  = PT_DESC;
-    hdr->flags  = 0;
+    hdr->flags  = HF_RETX_CAPABLE;
     hdr->sfmt   = static_cast<uint8_t> (wireFormat.load (std::memory_order_acquire));
     hdr->nchan  = static_cast<uint8_t> (ringNumChannels);
     hdr->sender = senderUid;
@@ -777,6 +832,10 @@ void SendStream::sendPeriodFromFifoToAllActive() noexcept
     const uint32_t periodStartFrame = absoluteFrame.load (std::memory_order_relaxed);
     const auto rawHandle = socket->getRawSocketHandle();
 
+    // Only record history while a robust-mode receiver is asking for it.
+    RetxHistory* const hist = retxRecordingNow (steadyNowUs())
+                                ? retxHistory.load (std::memory_order_acquire) : nullptr;
+
     while (frameOffset < ringBlockSize)
     {
         const int frames = juce::jmin (framesPerPkt, ringBlockSize - frameOffset);
@@ -787,7 +846,7 @@ void SendStream::sendPeriodFromFifoToAllActive() noexcept
 
         std::memcpy (hdr->magic, kMagic, sizeof (kMagic));
         hdr->ptype  = PT_DATA;
-        hdr->flags  = static_cast<uint8_t> (isLast ? HF_LAST_OF_PERIOD : 0);
+        hdr->flags  = static_cast<uint8_t> (HF_RETX_CAPABLE | (isLast ? HF_LAST_OF_PERIOD : 0));
         hdr->sfmt   = static_cast<uint8_t> (fmt);
         hdr->nchan  = static_cast<uint8_t> (ringNumChannels);
         hdr->sender = senderUid;
@@ -846,6 +905,18 @@ void SendStream::sendPeriodFromFifoToAllActive() noexcept
         }
 
         const int totalBytes = kDataHeaderBytes + frames * frameBytes;
+
+        if (hist != nullptr && totalBytes <= hist->slotBytes)
+        {
+            const auto idx = static_cast<size_t> (hist->written % hist->numSlots);
+            std::memcpy (hist->data.data() + idx * static_cast<size_t> (hist->slotBytes),
+                         netBuffer.data(), static_cast<size_t> (totalBytes));
+            hist->count[idx] = dat->count;
+            hist->nfram[idx] = dat->nfram;
+            hist->bytes[idx] = static_cast<uint16_t> (totalBytes);
+            ++hist->written;
+        }
+
         for (auto& addr : snap)
         {
             auto sent = ::sendto (rawHandle,
@@ -865,6 +936,131 @@ void SendStream::sendPeriodFromFifoToAllActive() noexcept
 
     absoluteFrame.fetch_add (static_cast<uint32_t> (ringBlockSize),
                              std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Retransmission (robust / Wi-Fi mode)
+// ---------------------------------------------------------------------------
+
+void SendStream::handleNackPacket (const CommonHeader& hdr,
+                                   const uint8_t* buf, int nbytes) noexcept
+{
+    if (hdr.sender == 0) return;
+
+    // Only resend to a receiver we are already streaming to, and only to the
+    // address on file for it — a NACK can't be used to aim traffic elsewhere.
+    sockaddr_in to {};
+    bool found = false;
+    {
+        const juce::ScopedLock sl (targetsLock);
+        for (auto& t : targets)
+            if (t.state == TargetState::Active && t.receiverUid == hdr.sender)
+            {
+                to = t.addr;
+                found = true;
+                break;
+            }
+    }
+    if (! found) return;
+
+    nacksReceived.fetch_add (1, std::memory_order_relaxed);
+
+    // First NACK of this prepare: build the history. ringBlockSize /
+    // ringNumChannels / ringSampleRate are fixed while the threads run.
+    if (retxHistory.load (std::memory_order_acquire) == nullptr
+        && ringBlockSize > 0 && ringNumChannels > 0 && ringSampleRate > 0)
+    {
+        auto h = std::make_unique<RetxHistory>();
+        // Sized for float32, the largest packets and the most of them.
+        const int fpp = juce::jmax (1, juce::jmin (ringBlockSize,
+                                                   framesPerPacket (ringNumChannels, SF_FLOAT32)));
+        h->slotBytes = kDataHeaderBytes + fpp * ringNumChannels * sampleSizeBytes (SF_FLOAT32);
+        h->numSlots  = static_cast<uint64_t> (std::ceil (kRetxHistorySec * ringSampleRate / fpp)) + 8;
+        h->data.assign  (static_cast<size_t> (h->numSlots) * static_cast<size_t> (h->slotBytes), 0);
+        h->count.assign (static_cast<size_t> (h->numSlots), 0);
+        h->nfram.assign (static_cast<size_t> (h->numSlots), 0);
+        h->bytes.assign (static_cast<size_t> (h->numSlots), 0);
+        retxHistoryOwner = std::move (h);
+        retxHistory.store (retxHistoryOwner.get(), std::memory_order_release);
+        std::cerr << "mcfx_send: receiver uid=" << std::hex << hdr.sender << std::dec
+                  << " asked for retransmission — keeping "
+                  << retxHistoryOwner->numSlots << " packets of history" << std::endl;
+    }
+    retxLastNackUs.store (steadyNowUs(), std::memory_order_relaxed);
+
+    NackPayload np {};
+    std::memcpy (&np, buf + sizeof (CommonHeader), sizeof (np));
+    const int fit = (nbytes - kNackHeaderBytes) / static_cast<int> (sizeof (NackRange));
+    const int n   = juce::jmin (static_cast<int> (np.nranges), kMaxNackRanges, fit);
+    if (n <= 0) return;   // keep-alive
+
+    {
+        const juce::ScopedLock sl (retxLock);
+        for (int i = 0; i < n && retxQueue.size() < kRetxQueueMax; ++i)
+        {
+            NackRange r {};
+            std::memcpy (&r, buf + kNackHeaderBytes + i * static_cast<int> (sizeof (NackRange)),
+                         sizeof (r));
+            if (r.nfram == 0) continue;
+            retxQueue.push_back ({ to, r.start, r.nfram });
+        }
+    }
+    wake.signal();
+}
+
+void SendStream::serviceRetransmits() noexcept
+{
+    RetxHistory* const h = retxHistory.load (std::memory_order_acquire);
+    if (h == nullptr || ! socket) return;
+
+    {
+        const juce::ScopedLock sl (retxLock);
+        if (retxQueue.empty()) return;
+        retxScratch.swap (retxQueue);   // both pre-reserved: no allocation
+    }
+
+    const auto rawHandle = socket->getRawSocketHandle();
+    const uint64_t avail = juce::jmin (h->written, h->numSlots);
+    int budget = kRetxBudgetPerPass;
+
+    for (const auto& req : retxScratch)
+    {
+        if (budget <= 0) break;
+
+        // Slots hold packets in send order, so frame counts ascend: walk
+        // back from the newest until we are past the start of the range.
+        // The matches form one contiguous run of slots. 32-bit differences
+        // keep this right across the wire count's wrap.
+        const uint32_t reqEnd = req.start + req.nfram;
+        uint64_t oldestOrd = 0;
+        int matches = 0;
+        for (uint64_t back = 1; back <= avail; ++back)
+        {
+            const uint64_t ord = h->written - back;
+            const auto idx = static_cast<size_t> (ord % h->numSlots);
+            const uint32_t c = h->count[idx];
+            const uint32_t e = c + h->nfram[idx];
+            if (static_cast<int32_t> (e - req.start) <= 0) break;       // before the range
+            if (static_cast<int32_t> (c - reqEnd)    >= 0) continue;    // after the range
+            oldestOrd = ord;
+            ++matches;
+        }
+
+        // Oldest first: it is the closest to its playout deadline.
+        for (int k = 0; k < matches && budget > 0; ++k, --budget)
+        {
+            const auto idx = static_cast<size_t> ((oldestOrd + static_cast<uint64_t> (k)) % h->numSlots);
+            uint8_t* pkt = h->data.data() + idx * static_cast<size_t> (h->slotBytes);
+            reinterpret_cast<CommonHeader*> (pkt)->flags |= HF_RETRANSMIT;
+            const auto sent = ::sendto (rawHandle, reinterpret_cast<const char*> (pkt),
+                                        static_cast<size_t> (h->bytes[idx]), 0,
+                                        reinterpret_cast<const sockaddr*> (&req.to),
+                                        sizeof (req.to));
+            if (sent > 0)
+                retxPackets.fetch_add (1, std::memory_order_relaxed);
+        }
+    }
+    retxScratch.clear();
 }
 
 // ---------------------------------------------------------------------------

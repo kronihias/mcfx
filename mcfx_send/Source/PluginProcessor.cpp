@@ -615,6 +615,7 @@ void McfxSendAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         state.setProperty ("ch_cap", sendChannelsCap, nullptr);
     }
     state.setProperty ("fmt", static_cast<int> (getWireFormat()), nullptr);
+    state.setProperty ("qos", static_cast<int> (getQosClass()), nullptr);
     state.setProperty ("password", getPassword(), nullptr);
     state.setProperty ("auto_reconnect",
                        isAutoReconnectEnabled() ? 1 : 0, nullptr);
@@ -672,6 +673,9 @@ void McfxSendAudioProcessor::setStateInformation (const void* data, int sizeInBy
             const int f = juce::jlimit (1, 3, static_cast<int> (t.getProperty ("fmt", 3)));
             setWireFormat (static_cast<mcfx::net::SampleFormat> (f));
         }
+        if (t.hasProperty ("qos"))
+            setQosClass (static_cast<mcfx::net::QosClass> (
+                juce::jlimit (0, 2, static_cast<int> (t.getProperty ("qos", 0)))));
         if (t.hasProperty ("ch_cap"))
             setSendChannels (static_cast<int> (t.getProperty ("ch_cap", 0)));
         if (t.hasProperty ("password"))

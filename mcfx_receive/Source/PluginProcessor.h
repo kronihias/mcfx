@@ -53,6 +53,11 @@ public:
     void setJitterFloorMs (int ms) { stream.setJitterFloorMs (ms); }
     int  getJitterFloorMs() const noexcept { return stream.getJitterFloorMs(); }
 
+    // Robust (Wi-Fi) mode: resend requests, late-packet recovery and a
+    // jitter-sized buffer, at the price of more latency. See RecvStream.
+    void setRobustMode (bool on) { stream.setRobustMode (on); }
+    bool getRobustMode() const noexcept { return stream.getRobustMode(); }
+
     // ----- Bidirectional connect -------------------------------------------
 
     // isUserAction=true (default, from editor) cancels any pending

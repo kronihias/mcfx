@@ -506,6 +506,7 @@ void McfxReceiveAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         state.setProperty ("port", desiredPort, nullptr);
     }
     state.setProperty ("jitter_ms", getJitterFloorMs(), nullptr);
+    state.setProperty ("robust", getRobustMode() ? 1 : 0, nullptr);
     state.setProperty ("password", getPassword(), nullptr);
     state.setProperty ("auto_reconnect",
                        isAutoReconnectEnabled() ? 1 : 0, nullptr);
@@ -561,6 +562,8 @@ void McfxReceiveAudioProcessor::setStateInformation (const void* data, int sizeI
         setListenPort (static_cast<int> (t.getProperty ("port", 0)));
         if (t.hasProperty ("jitter_ms"))
             setJitterFloorMs (static_cast<int> (t.getProperty ("jitter_ms", 25)));
+        // Absent in sessions saved before robust mode existed: stays off.
+        setRobustMode (static_cast<int> (t.getProperty ("robust", 0)) != 0);
         if (t.hasProperty ("password"))
             setPassword (t.getProperty ("password", "").toString());
 

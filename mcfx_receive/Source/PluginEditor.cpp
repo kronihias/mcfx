@@ -132,6 +132,26 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
         processor.setJitterFloorMs ((int) jitterSlider.getValue());
     };
 
+    addAndMakeVisible (robustToggle);
+    robustToggle.setTooltip (
+        "For Wi-Fi and other lossy or bursty links. Trades latency for\n"
+        "reliability:\n"
+        "  - lost packets are requested again from the sender and\n"
+        "    slotted in before they are due to play;\n"
+        "  - packets that arrive late or out of order are used\n"
+        "    instead of dropped;\n"
+        "  - the buffer is sized from the measured network jitter\n"
+        "    (at least 60 ms), on top of the floor set here;\n"
+        "  - a short network stall plays silence and resumes in\n"
+        "    place instead of re-buffering.\n"
+        "Leave it off on a wired network: the lowest latency is the\n"
+        "plain jitter floor. Resending needs a sender of the same\n"
+        "version or newer; with an older one the rest still applies.");
+    robustToggle.setToggleState (processor.getRobustMode(), juce::dontSendNotification);
+    robustToggle.onClick = [this]() {
+        processor.setRobustMode (robustToggle.getToggleState());
+    };
+
     addAndMakeVisible (pwLabel);
     addAndMakeVisible (pwEditor);
     pwEditor.setPasswordCharacter ((juce_wchar) 0x2022);
@@ -235,6 +255,15 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
         "    Current ring fill in source frames. Targets prefill +\n"
         "    period/2 in steady state; the adaptive resampler nudges\n"
         "    its ratio to keep this stable as the two clocks drift.\n\n"
+        "jit <X>ms    (Wi-Fi mode) peak arrival jitter over the last\n"
+        "             ~30 s; the buffer is sized from it.\n"
+        "recov <N>    (Wi-Fi mode) gap frames filled in time by a\n"
+        "             resent or late packet. \"no-resend\" means the\n"
+        "             sender is too old to answer resend requests.\n"
+        "lost <N>     (Wi-Fi mode) gap frames that still reached\n"
+        "             playout as silence.\n"
+        "wait <N>     (Wi-Fi mode) frames of silence played while the\n"
+        "             network delivered nothing.\n"
         "gap <N>      frames zero-filled to cover packet loss.\n"
         "underrun <N> times the audio thread found the ring empty.\n"
         "reorderDrop <N> packets dropped because they arrived after\n"
@@ -450,6 +479,8 @@ void McfxReceiveAudioProcessorEditor::resized()
 
     auto row2 = area.removeFromTop (28);
     jitterLabel.setBounds (row2.removeFromLeft (130));
+    robustToggle.setBounds (row2.removeFromRight (170));
+    row2.removeFromRight (8);
     jitterSlider.setBounds (row2);
     area.removeFromTop (6);
 
@@ -501,6 +532,9 @@ void McfxReceiveAudioProcessorEditor::resized()
 void McfxReceiveAudioProcessorEditor::timerCallback()
 {
     processor.pollHostState();
+
+    // The host may have restored a session since the editor opened.
+    robustToggle.setToggleState (processor.getRobustMode(), juce::dontSendNotification);
 
     // Local listen-port + this machine's IPv4 addresses. The user can
     // read the IP off the screen and give it to a sender peer who has
@@ -580,6 +614,14 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
                            : juce::String())
                      + "  lat ~" + juce::String (p.totalLatencyMs) + "ms"
                      + "  fill " + juce::String (p.fillFrames) + " fr";
+            if (p.robustTargetMs > 0)
+            {
+                netText += "  jit " + juce::String (p.jitterMs) + "ms";
+                if (! p.senderRetxCapable) netText += "  no-resend";
+                if (p.recoveredFrames) netText += "  recov " + juce::String (p.recoveredFrames);
+                if (p.lostFrames)      netText += "  lost "  + juce::String (p.lostFrames);
+                if (p.starvedFrames)   netText += "  wait "  + juce::String (p.starvedFrames);
+            }
             if (p.gapFrames)      netText += "  gap "       + juce::String (p.gapFrames);
             if (p.underruns)      netText += "  underrun "  + juce::String (p.underruns);
             if (p.droppedReorder) netText += "  reorderDrop " + juce::String (p.droppedReorder);

@@ -221,24 +221,41 @@ inline void tuneKernelUdpBuffers (int rawHandle, const char* tag = "mcfx_net") n
     juce::ignoreUnused (tag);
 }
 
-// Mark egress packets as high-priority.
-inline void applyAudioQos (int rawHandle, const char* tag = "mcfx_net") noexcept
+// Traffic class for egress packets. Voice is the long-standing default: it
+// maps to DSCP EF and, on Wi-Fi, to the WMM voice queue (AC_VO). That queue
+// has the shortest contention window, but on many chipsets it also disables
+// frame aggregation, which caps throughput — a poor fit for a multi-Mbit
+// multichannel stream. Video (AF41 / AC_VI) keeps aggregation; BestEffort
+// leaves the packets unmarked. Selectable so it can be compared on a real
+// link instead of guessed.
+enum class QosClass : std::uint8_t { Voice = 0, Video = 1, BestEffort = 2 };
+
+// Mark egress packets with the given traffic class.
+inline void applyAudioQos (int rawHandle, const char* tag = "mcfx_net",
+                           QosClass qos = QosClass::Voice) noexcept
 {
    #if defined(__APPLE__)
-    const int svc = NET_SERVICE_TYPE_VO;
+    const int svc = (qos == QosClass::Voice) ? NET_SERVICE_TYPE_VO
+                  : (qos == QosClass::Video) ? NET_SERVICE_TYPE_VI
+                                             : NET_SERVICE_TYPE_BE;
     [[maybe_unused]] int rc = ::setsockopt (rawHandle, SOL_SOCKET, SO_NET_SERVICE_TYPE,
                                             &svc, sizeof (svc));
-    DBG (juce::String (tag) + ": SO_NET_SERVICE_TYPE=VO rc=" + juce::String (rc));
+    DBG (juce::String (tag) + ": SO_NET_SERVICE_TYPE=" + juce::String (svc)
+         + " rc=" + juce::String (rc));
    #elif defined(_WIN32)
     // IP_TOS without elevation is typically ignored on Windows, but
     // costs nothing to try. The proper fix would be qWave (qos2.h),
     // which adds a build dependency we don't want today.
-    const DWORD tos = 0xB8; // DSCP-EF
+    const DWORD tos = (qos == QosClass::Voice) ? 0xB8     // DSCP EF
+                    : (qos == QosClass::Video) ? 0x88     // DSCP AF41
+                                               : 0x00;
     [[maybe_unused]] int rc = ::setsockopt (static_cast<SOCKET> (rawHandle), IPPROTO_IP, IP_TOS,
                                             reinterpret_cast<const char*> (&tos), sizeof (tos));
-    DBG (juce::String (tag) + ": IP_TOS=0xB8 rc=" + juce::String (rc));
+    DBG (juce::String (tag) + ": IP_TOS=" + juce::String ((int) tos) + " rc=" + juce::String (rc));
    #else
-    const int tos = 0xB8; // DSCP 46 (Expedited Forwarding) << 2
+    const int tos = (qos == QosClass::Voice) ? 0xB8       // DSCP 46 (Expedited Forwarding) << 2
+                  : (qos == QosClass::Video) ? 0x88       // DSCP 34 (AF41) << 2
+                                             : 0x00;
     [[maybe_unused]] int rc4 = ::setsockopt (rawHandle, IPPROTO_IP,   IP_TOS,      &tos, sizeof (tos));
     [[maybe_unused]] int rc6 = -1;
    #ifdef IPV6_TCLASS
@@ -246,12 +263,14 @@ inline void applyAudioQos (int rawHandle, const char* tag = "mcfx_net") noexcept
    #endif
     [[maybe_unused]] int rcp = -1;
    #ifdef SO_PRIORITY
-    const int prio = 6; // 802.1q VO
+    const int prio = (qos == QosClass::Voice) ? 6         // 802.1q VO
+                   : (qos == QosClass::Video) ? 5         // 802.1q VI
+                                              : 0;
     rcp = ::setsockopt (rawHandle, SOL_SOCKET, SO_PRIORITY, &prio, sizeof (prio));
    #endif
-    DBG (juce::String (tag) + ": IP_TOS=0xB8 v4rc=" + juce::String (rc4)
+    DBG (juce::String (tag) + ": IP_TOS=" + juce::String (tos) + " v4rc=" + juce::String (rc4)
          + " v6rc=" + juce::String (rc6)
-         + " SO_PRIORITY=6 rc=" + juce::String (rcp));
+         + " SO_PRIORITY rc=" + juce::String (rcp));
    #endif
     juce::ignoreUnused (tag);
 }

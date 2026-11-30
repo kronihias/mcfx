@@ -71,6 +71,9 @@ private:
     juce::Label    formatLabel { {}, "Format:" };
     juce::ComboBox formatCombo;
 
+    juce::Label    qosLabel { {}, "Network priority:" };
+    juce::ComboBox qosCombo;
+
     juce::Label    pwLabel { {}, "Password (optional):" };
     juce::TextEditor pwEditor;
 

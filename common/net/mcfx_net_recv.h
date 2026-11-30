@@ -80,6 +80,20 @@ public:
     void setJitterFloorMs (int ms) noexcept;
     int  getJitterFloorMs() const noexcept { return jitterFloorMs.load (std::memory_order_relaxed); }
 
+    // Robust (Wi-Fi) mode. Off by default; with it off the receiver behaves
+    // exactly as it always has. With it on, the receiver trades latency for
+    // resilience on lossy / bursty links:
+    //   * missing packets are requested again from the sender (PT_NACK) and
+    //     slotted into the ring when they arrive, as are merely late ones;
+    //   * the jitter buffer target follows the measured arrival jitter, with
+    //     a minimum that leaves time for a resend round trip;
+    //   * a short starvation plays silence and keeps the stream position
+    //     instead of dropping the stream and re-buffering.
+    // Retransmission needs a sender that advertises HF_RETX_CAPABLE; with an
+    // older sender the other two still apply.
+    void setRobustMode (bool on) noexcept;
+    bool getRobustMode() const noexcept { return robustMode.load (std::memory_order_relaxed); }
+
     // ----- Bidirectional connect -------------------------------------------
 
     // Send an INVITE to the given sender host:port. The sender will
@@ -224,6 +238,14 @@ public:
         // useful proxy for network jitter health, and changes signal
         // path-quality changes. Reported in milliseconds.
         double       smoothedNetSpreadMs;
+        // Robust-mode telemetry (all zero with robust mode off).
+        bool         senderRetxCapable;  // sender advertises HF_RETX_CAPABLE
+        int          jitterMs;           // peak arrival jitter over the last ~30 s
+        int          robustTargetMs;     // jitter-derived buffer target, 0 = off
+        uint64_t     recoveredFrames;    // gap frames filled by a late / resent packet
+        uint64_t     lostFrames;         // gap frames that reached playout unfilled
+        uint64_t     starvedFrames;      // frames of silence played while waiting for data
+        uint64_t     nacksSent;
     };
     // For UI use only — message thread, not audio.
     std::vector<PeerSnapshot> snapshotPeers() const;
@@ -250,6 +272,11 @@ private:
     void tickInviteRetries() noexcept;
     bool passwordMatches (const std::uint8_t inviterHash[32]) const noexcept;
     bool isAcceptedUid   (uint32_t uid) const noexcept;
+
+    // Robust mode, NetThread: expire / re-request holes, send the keep-alive,
+    // refresh the jitter-derived buffer target.
+    void serviceRobust() noexcept;
+    void sendNack (PeerStream& peer, const NackRange* ranges, int n) noexcept;
 
     // Drop the PeerStream matching the given UID from the peers list.
     // Called whenever a sender goes away (sender's UNINVITE arrives, or
@@ -317,6 +344,8 @@ private:
     // default as sonolink, comfortable on a clean LAN. Atomic for
     // lock-free read on the audio thread.
     std::atomic<int> jitterFloorMs { 25 };
+
+    std::atomic<bool> robustMode { false };
 
     // Anticipative-render detection (audio thread only — single producer/
     // consumer of these). Some hosts (REAPER's anticipative-FX setting)
