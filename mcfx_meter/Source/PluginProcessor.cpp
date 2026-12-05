@@ -254,6 +254,9 @@ void Ambix_meterAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
         _my_meter_dsp.getUnchecked(i)->setAudioParams((int)sampleRate, samplesPerBlock);
         _my_meter_dsp.getUnchecked(i)->setParams(_hold, _fall);
     }
+    // Whatever was captured before is not what comes next.
+    _scope_capture.noteStreamRestart();
+    _band_analyser.noteStreamRestart();
 }
 
 void Ambix_meterAudioProcessor::releaseResources()

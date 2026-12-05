@@ -340,6 +340,13 @@ void SpectrumComponent::tick()
                                     (int64) std::ceil (kMaxCatchUpSec * sr / hop));
     if (nextFrame_ < 0 || newest - nextFrame_ + 1 > maxFrames)
         nextFrame_ = jmax ((int64) 0, newest - (nextFrame_ < 0 ? 0 : maxFrames - 1));
+    // Frames must not reach back before the unbroken audio the capture
+    // holds (it starts over when the stream was interrupted: view hidden,
+    // editor closed, host stopped). One that did would be part silence, and
+    // the step into the audio would read as a broadband click - which the
+    // peak hold would then keep.
+    const int64 validStart = capture_->getValidStart();
+    nextFrame_ = jmax (nextFrame_, (validStart + hop - 1) / hop);
     if (nextFrame_ > newest)
         return;                                         // nothing new (transport stopped)
 

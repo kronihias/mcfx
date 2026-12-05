@@ -439,6 +439,7 @@ void SpectrogramComponent::updateDecimation (int64 written)
     {
         const int64 startAbs = written - jmin ((int64) valid, (int64) kDecRing * D) + L;
         nextDec_ = (startAbs + D - 1) / D;
+        decStart_ = nextDec_;
         for (auto& r : decRing_) std::fill (r.begin(), r.end(), 0.f);
     }
 
@@ -673,8 +674,32 @@ void SpectrogramComponent::tick()
     // A column's frames reach back a column hop before its centre, so that
     // much more has to be left in the ring.
     const int lead = leadSamples();
+    bool brokeOff = false;
     if (nextColAbs_ < 0.0 || (double) written - nextColAbs_ > (double) (capture_->getCapacity() - N) - hop)
+    {
         nextColAbs_ = (double) (written - lead);
+        brokeOff = true;
+    }
+
+    // The capture holds one unbroken stretch of audio; it starts over when
+    // the stream was interrupted (view hidden, editor closed, host stopped).
+    // Every frame of a column has to lie inside it: one that reached back
+    // before its start would be part silence, and the step into the audio
+    // would show as a broadband click that was never in the signal. So the
+    // next column waits until its frames fit, FFT and bass both.
+    const int64 stretch = capture_->getStretchStart();
+    if (stretch != stretch_)
+    {
+        brokeOff = brokeOff || stretch_ >= 0;
+        stretch_ = stretch;
+    }
+    const double earliest = (double) capture_->getValidStart() + hop + (double) jmax (lead, N / 2);
+    if (nextColAbs_ < earliest)
+        nextColAbs_ = earliest;
+
+    // Time is missing between the last column and the next: say so.
+    if (brokeOff && colCount_ > 0 && ! lastColBlank_)
+        produceBlankColumn();
 
     int produced = 0;
     while (nextColAbs_ + lead <= (double) written && produced < 64)
@@ -732,7 +757,10 @@ void SpectrogramComponent::produceColumn (double centreAbs, double colHop)
         {
             const int64 jc = (int64) std::llround ((double) (centre + firDelay_) / (double) decim_);
             bassStart = jc - Nd / 2;
-            haveBass = bassStart + Nd - 1 < nextDec_ && bassStart >= nextDec_ - kDecRing;
+            // ... and only if the ring holds the whole frame: a frame that
+            // starts before the decimated history does would be part silence.
+            haveBass = bassStart + Nd - 1 < nextDec_ && bassStart >= nextDec_ - kDecRing
+                    && bassStart >= decStart_;
         }
 
         for (int li = 0; li < numL; ++li)
@@ -849,6 +877,21 @@ void SpectrogramComponent::produceColumn (double centreAbs, double colHop)
     }
 
     ++colCount_;
+    lastColBlank_ = false;
+}
+
+void SpectrogramComponent::produceBlankColumn()
+{
+    const int col = (int) (colCount_ % cols_);
+    for (int li = 0; li < (int) lanes_.size(); ++li)
+    {
+        auto& lane = lanes_[(size_t) li];
+        std::fill_n (lane.db.begin() + (std::ptrdiff_t) ((size_t) col * (size_t) rows_), rows_, kFloorDb);
+        lane.colMax[(size_t) col] = kFloorDb;
+        lane.image.clear (Rectangle<int> (col, 0, 1, rows_), lut_[0]);
+    }
+    ++colCount_;
+    lastColBlank_ = true;
 }
 
 void SpectrogramComponent::recolourAll()

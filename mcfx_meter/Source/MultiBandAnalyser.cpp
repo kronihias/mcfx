@@ -90,6 +90,8 @@ void MultiBandAnalyser::prepare (double sampleRate, int numChannels)
                        false, true, false);
         ring_.clear();
         written_.store (0, std::memory_order_relaxed);
+        writeEnd_.store (0, std::memory_order_relaxed);
+        validFrom_.store (0, std::memory_order_relaxed);
     }
     nextFrame_ = -1;
 
@@ -138,18 +140,38 @@ void MultiBandAnalyser::setActive (bool shouldBeActive)
 void MultiBandAnalyser::push (const AudioSampleBuffer& buffer, int numSamples)
 {
     if (! ready_ || ! active_.load (std::memory_order_relaxed))
+    {
+        interrupted_ = true;
         return;
+    }
 
     // Skip the block rather than write into a ring prepare() may be replacing.
+    // (Only prepare() and reset() hold this lock; compute() does not.)
     const juce::SpinLock::ScopedTryLockType sl (ringLock_);
     if (! sl.isLocked() || ring_.getNumSamples() <= 0)
+    {
+        interrupted_ = true;
         return;
+    }
 
     const int size = ring_.getNumSamples();
     const int nCh  = jmin (buffer.getNumChannels(), ring_.getNumChannels());
     const int n    = jmin (numSamples, size);
     const int skip = numSamples - n;          // oversized block: keep the newest
-    const int wp   = (int) (written_.load (std::memory_order_relaxed) & (int64) (size - 1));
+    const int64 w  = written_.load (std::memory_order_relaxed);
+    const int wp   = (int) (w & (int64) (size - 1));
+
+    // A block that does not carry straight on from the last one written
+    // starts a new unbroken stretch (see ScopeCapture::push).
+    const double nowMs   = Time::getMillisecondCounterHiRes();
+    const double blockMs = sampleRate_ > 0.0 ? 1000.0 * (double) numSamples / sampleRate_ : 0.0;
+    if (interrupted_ || skip > 0 || nowMs - lastPushMs_ > 500.0 + 4.0 * blockMs
+        || restart_.exchange (false, std::memory_order_relaxed))
+        validFrom_.store (w, std::memory_order_release);
+    interrupted_ = false;
+    lastPushMs_  = nowMs;
+
+    writeEnd_.store (w + n);        // announced before the overwrite, seq_cst
 
     // Two segments per channel rather than a per-sample modulo: at 128 channels
     // the difference is a memcpy against a quarter of a million branches.
@@ -164,7 +186,7 @@ void MultiBandAnalyser::push (const AudioSampleBuffer& buffer, int numSamples)
             ring_.copyFrom (ch, 0, src + first, rest);
     }
 
-    written_.fetch_add (n, std::memory_order_release);
+    written_.store (w + n, std::memory_order_release);
 }
 
 void MultiBandAnalyser::setSmoothingTime (float seconds)
@@ -187,6 +209,9 @@ void MultiBandAnalyser::compute()
     if (nextFrame_ < 0 || newest - nextFrame_ + 1 > kMaxFramesPerCall)
         nextFrame_ = jmax ((int64) 0, newest - (nextFrame_ < 0 ? 0 : kMaxFramesPerCall - 1));
 
+    // No frame across the start of the unbroken audio (see validFrom_).
+    nextFrame_ = jmax (nextFrame_, (validFrom_.load (std::memory_order_acquire) + hop_ - 1) / hop_);
+
     const float alpha = smoothTau_ > 0.f
                           ? (float) std::exp (-(double) hop_ / (smoothTau_ * sampleRate_)) : 0.f;
 
@@ -199,11 +224,9 @@ void MultiBandAnalyser::compute()
 
         for (int ch = 0; ch < numChannels_; ++ch)
         {
-            // Hold the lock only for the copy — holding it across the
-            // transform would make the audio thread's try-lock fail and drop
-            // blocks.
+            // No lock: the audio thread must never skip a block for this.
+            // The copy is checked afterwards instead.
             {
-                const juce::SpinLock::ScopedLockType sl (ringLock_);
                 if (ch >= ring_.getNumChannels())
                     continue;
 
@@ -216,6 +239,16 @@ void MultiBandAnalyser::compute()
                 FloatVectorOperations::copy (t, src + pos, first);
                 if (first < fftSize_)
                     FloatVectorOperations::copy (t + first, src, fftSize_ - first);
+
+                // The audio thread got far enough ahead to be overwriting
+                // this frame while it was read (a long GUI stall): its
+                // samples cannot be trusted. Give up on it and carry on from
+                // the newest audio next time.
+                if (writeEnd_.load() - start > (int64) size)
+                {
+                    nextFrame_ = -1;
+                    return;
+                }
             }
 
             FloatVectorOperations::multiply (fft_.getTimeBuffer(), window_.data(), fftSize_);
@@ -276,6 +309,8 @@ void MultiBandAnalyser::reset()
         const juce::SpinLock::ScopedLockType sl (ringLock_);
         ring_.clear();
         written_.store (0, std::memory_order_relaxed);
+        writeEnd_.store (0, std::memory_order_relaxed);
+        validFrom_.store (0, std::memory_order_relaxed);
     }
     nextFrame_ = -1;
     std::fill (levels_.begin(), levels_.end(), 0.f);

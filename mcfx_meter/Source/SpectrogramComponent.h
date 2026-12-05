@@ -149,6 +149,10 @@ private:
     /** One history column centred on `centreAbs`, from frames spread evenly
         over the `colHop` samples up to it. */
     void produceColumn (double centreAbs, double colHop);
+    /** One empty column: marks a break in time (the audio stopped, or the
+        view was hidden) so what is left and right of it is not read as
+        adjacent. */
+    void produceBlankColumn();
 
     // Fine bass: decimator + constant-Q, see the class comment.
     void prepareBass (double sr);
@@ -219,6 +223,9 @@ private:
     std::vector<float> fir_;                          // linear-phase anti-alias lowpass
     std::vector<std::vector<float>> decRing_;         // per shown channel, kDecRing
     int64 nextDec_ = -1;                              // next decimated index to compute
+    int64 decStart_ = 0;                              // first decimated index the ring really holds
+    int64 stretch_ = -1;                              // capture's stretch start when last looked at
+    bool  lastColBlank_ = false;                      // the newest column is a break marker
     AudioSampleBuffer rawBuf_;
     std::vector<float> cqMag_, bassPow_, bassMag_;
     std::vector<float> rowCqPos_, rowBassW_;          // per row: constant-Q bin position, bass weight
