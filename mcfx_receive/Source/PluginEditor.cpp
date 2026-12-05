@@ -132,25 +132,33 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
         processor.setJitterFloorMs ((int) jitterSlider.getValue());
     };
 
-    addAndMakeVisible (robustToggle);
-    robustToggle.setTooltip (
-        "For Wi-Fi and other lossy or bursty links. Trades latency for\n"
-        "reliability:\n"
+    addAndMakeVisible (latencyLabel);
+    latencyLabel.setJustificationType (juce::Justification::centredLeft);
+    latencyLabel.setFont (juce::Font (juce::FontOptions (15.0f).withStyle ("Bold")));
+    latencyLabel.setMinimumHorizontalScale (0.7f);
+    latencyLabel.setTooltip (
+        "Latency from the sender plug-in's input to this plug-in's\n"
+        "output, using the buffer depth actually held right now (not\n"
+        "just the setting): sender block + buffer + receiver block +\n"
+        "resampler. \"-> X ms\" means the buffer is still moving and\n"
+        "the latency is heading for X.\n"
+        "Not included: the network itself (about 1 ms on a LAN, a few\n"
+        "ms on Wi-Fi) and each host's own audio interface latency.\n\n"
+        "Wi-Fi mode switches on by itself, per sender, when the link\n"
+        "loses packets or delivers them unevenly, and off again after\n"
+        "two clean minutes. While on:\n"
         "  - lost packets are requested again from the sender and\n"
         "    slotted in before they are due to play;\n"
         "  - packets that arrive late or out of order are used\n"
         "    instead of dropped;\n"
         "  - the buffer is sized from the measured network jitter\n"
-        "    (at least 60 ms), on top of the floor set here;\n"
+        "    (at least 60 ms), so the latency goes up;\n"
         "  - a short network stall plays silence and resumes in\n"
         "    place instead of re-buffering.\n"
-        "Leave it off on a wired network: the lowest latency is the\n"
-        "plain jitter floor. Resending needs a sender of the same\n"
-        "version or newer; with an older one the rest still applies.");
-    robustToggle.setToggleState (processor.getRobustMode(), juce::dontSendNotification);
-    robustToggle.onClick = [this]() {
-        processor.setRobustMode (robustToggle.getToggleState());
-    };
+        "The switch does not interrupt the audio: the buffer is\n"
+        "deepened (and later given back) gradually. On a clean wired\n"
+        "network it stays off and the latency is the jitter floor.\n"
+        "Resending needs a sender of the same version or newer.");
 
     addAndMakeVisible (pwLabel);
     addAndMakeVisible (pwEditor);
@@ -242,21 +250,19 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
         "    packet as fit in a 1400-byte UDP datagram, so pkt/s\n"
         "    scales with channel count and sample format.\n\n"
         "buf <X>ms (+<Y>ms)\n"
-        "    Effective jitter buffer depth. <X> is the user-set\n"
-        "    floor; the optional (+<Y>ms) is per-peer auto-headroom\n"
-        "    that grows on packet loss / underrun and decays during\n"
-        "    clean periods, capped at 200 ms.\n\n"
-        "lat ~<X>ms\n"
-        "    Estimated total one-way latency: sender block + jitter\n"
-        "    buffer + receiver block + resampler group delay. Does\n"
-        "    not include actual network transit (would need synced\n"
-        "    clocks); on a LAN that's negligible vs. the buffer.\n\n"
+        "    Buffer depth aimed for: the floor (or the Wi-Fi mode\n"
+        "    target if larger) plus the optional (+<Y>ms) per-peer\n"
+        "    auto-headroom that grows on packet loss / underrun and\n"
+        "    decays during clean periods, capped at 200 ms.\n\n"
+        "lat <X>ms\n"
+        "    Same figure as the Latency line above.\n\n"
         "fill <N> fr\n"
         "    Current ring fill in source frames. Targets prefill +\n"
         "    period/2 in steady state; the adaptive resampler nudges\n"
         "    its ratio to keep this stable as the two clocks drift.\n\n"
-        "jit <X>ms    (Wi-Fi mode) peak arrival jitter over the last\n"
-        "             ~30 s; the buffer is sized from it.\n"
+        "jit <X>ms    peak arrival jitter over the last ~30 s; Wi-Fi\n"
+        "             mode switches on and sizes the buffer from it.\n"
+        "wifi         Wi-Fi mode is on for this sender.\n"
         "recov <N>    (Wi-Fi mode) gap frames filled in time by a\n"
         "             resent or late packet. \"no-resend\" means the\n"
         "             sender is too old to answer resend requests.\n"
@@ -277,14 +283,14 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
     // shrinks (the meter keeps its full height at the bottom), and a couple of
     // visible rows is plenty — there are rarely many peers on a network. The
     // floor leaves room for about two rows; the default for about five.
-    constrainer.setMinimumSize (560, 560);
+    constrainer.setMinimumSize (560, 586);
     constrainer.setMaximumSize (1600, 1400);
     setResizable (true, true);
     setConstrainer (&constrainer);
     resizer = std::make_unique<juce::ResizableCornerComponent> (this, &constrainer);
     addAndMakeVisible (*resizer);
 
-    setSize (660, 640);
+    setSize (660, 666);
     rebuildUnifiedRows();
     timerCallback();
     startTimerHz (2);
@@ -479,9 +485,9 @@ void McfxReceiveAudioProcessorEditor::resized()
 
     auto row2 = area.removeFromTop (28);
     jitterLabel.setBounds (row2.removeFromLeft (130));
-    robustToggle.setBounds (row2.removeFromRight (170));
-    row2.removeFromRight (8);
     jitterSlider.setBounds (row2);
+    area.removeFromTop (2);
+    latencyLabel.setBounds (area.removeFromTop (24));
     area.removeFromTop (6);
 
     auto rowPw = area.removeFromTop (28);
@@ -533,9 +539,6 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
 {
     processor.pollHostState();
 
-    // The host may have restored a session since the editor opened.
-    robustToggle.setToggleState (processor.getRobustMode(), juce::dontSendNotification);
-
     // Local listen-port + this machine's IPv4 addresses. The user can
     // read the IP off the screen and give it to a sender peer who has
     // to type it into Direct IP (no Bonjour across subnets etc.).
@@ -563,6 +566,8 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
     if (peers.empty())
     {
         peersLabel.setText ("Peers: (none)", juce::dontSendNotification);
+        latencyLabel.setText ("Latency: - (not connected)", juce::dontSendNotification);
+        latencyLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         networkLabel.setText ("(idle)",     juce::dontSendNotification);
         rateHistory.clear();
         lastSampleTimeSec = now;
@@ -571,6 +576,8 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
     {
         juce::String peersText = "Peers: ";
         juce::String netText;
+        juce::String latText;
+        bool anyWifi = false;
 
         juce::StringArray live;
         for (auto& p : peers) live.add (p.host + ":" + juce::String (p.port));
@@ -606,17 +613,44 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
                 return juce::String ((int) v) + " B/s";
             };
 
+            // Headline: the latency as it is right now, where it is heading
+            // if the buffer is still moving, and why.
+            {
+                if (i > 0) latText += "   |   ";
+                if (peers.size() > 1) latText += p.host + ": ";
+                const int targetLat = p.totalLatencyMs
+                                    - (p.measuredBufMs >= 0 ? p.measuredBufMs : p.effectiveBufMs)
+                                    + p.effectiveBufMs;
+                if (! p.primed)
+                    latText += "Latency " + juce::String (targetLat) + " ms (buffering...)";
+                else
+                {
+                    latText += "Latency " + juce::String (p.totalLatencyMs) + " ms";
+                    if (std::abs (targetLat - p.totalLatencyMs) >= 5)
+                        latText += " -> " + juce::String (targetLat) + " ms";
+                }
+                if (p.robustActive)
+                {
+                    anyWifi = true;
+                    latText += "  -  Wi-Fi mode ON (network jitter "
+                             + juce::String (p.jitterMs) + " ms)";
+                }
+                else
+                    latText += "  -  network clean";
+            }
+
             netText += fmtRate (h.ratePerSec)
                      + "  " + juce::String ((int) h.ppsRate) + " pkt/s"
                      + "  buf " + juce::String (p.effectiveBufMs) + "ms"
                      + (p.autoExtraMs > 0
                            ? " (+" + juce::String (p.autoExtraMs) + "ms)"
                            : juce::String())
-                     + "  lat ~" + juce::String (p.totalLatencyMs) + "ms"
+                     + "  lat " + juce::String (p.totalLatencyMs) + "ms"
                      + "  fill " + juce::String (p.fillFrames) + " fr";
-            if (p.robustTargetMs > 0)
+            netText += "  jit " + juce::String (p.jitterMs) + "ms";
+            if (p.robustActive)
             {
-                netText += "  jit " + juce::String (p.jitterMs) + "ms";
+                netText += "  wifi";
                 if (! p.senderRetxCapable) netText += "  no-resend";
                 if (p.recoveredFrames) netText += "  recov " + juce::String (p.recoveredFrames);
                 if (p.lostFrames)      netText += "  lost "  + juce::String (p.lostFrames);
@@ -629,6 +663,9 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
         }
         peersLabel.setText (peersText, juce::dontSendNotification);
         networkLabel.setText (netText,  juce::dontSendNotification);
+        latencyLabel.setText (latText,  juce::dontSendNotification);
+        latencyLabel.setColour (juce::Label::textColourId,
+                                anyWifi ? juce::Colour (0xffd9b438) : juce::Colour (0xff80c080));
         lastSampleTimeSec = now;
     }
 

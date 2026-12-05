@@ -80,7 +80,8 @@ private:
     // --- Settings rows --------------------------------------------------
     juce::Label  jitterLabel { {}, "Jitter floor (ms):" };
     juce::Slider jitterSlider;
-    juce::ToggleButton robustToggle { "Wi-Fi mode (robust)" };
+    // Headline readout: real latency per sender and whether Wi-Fi mode is on.
+    juce::Label  latencyLabel;
 
     juce::Label    pwLabel { {}, "Password (optional):" };
     juce::TextEditor pwEditor;

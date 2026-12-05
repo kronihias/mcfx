@@ -74,10 +74,12 @@ Direct IP tab.
   the receiver waits for before starting playback for a peer. Adaptive
   auto-extra adds on top per-peer in response to actual loss; the
   per-peer status line shows the current effective value.
-- **Wi-Fi mode (robust)** — toggle, off by default, persisted. For Wi-Fi
-  and other lossy or bursty links; trades latency for reliability. See
-  [Wi-Fi mode](#wi-fi-mode-robust) below. Leave it off on a wired
-  network.
+- **Latency** line — per sender, the latency as it is right now (see
+  [Latency](#latency)) and whether [Wi-Fi mode](#wi-fi-mode-robust) is
+  on. `Latency 48 ms -> 83 ms` means the buffer is still moving and the
+  latency is heading for 83 ms. Green while the network is clean, amber
+  while Wi-Fi mode is on. There is no switch for Wi-Fi mode: the
+  receiver turns it on and off by itself.
 - **Password** — gates inbound INVITEs and is sent in our outbound
   INVITEs. Empty = no auth. Persisted.
 - **Auto-reconnect** — toggle, persisted. Senders that were connected at
@@ -106,20 +108,29 @@ Direct IP tab.
 - **Peers** line — one entry per accepted sender: channel count, source
   address, and "(priming)" while the ring is still filling.
 - **Network** line — per peer: rate (B/s), packet rate (pps), current
-  effective jitter buffer, total estimated one-way latency
-  (`lat ~Xms`), ring fill, and counters for gap, underrun, reorderDrop.
-  In Wi-Fi mode also the measured jitter (`jit`), and the frames
+  jitter buffer target, latency (`lat Xms`, as in the Latency line),
+  ring fill, measured network jitter (`jit`), and counters for gap,
+  underrun, reorderDrop. With Wi-Fi mode on (`wifi`) also the frames
   recovered (`recov`), lost (`lost`) and waited for (`wait`).
 - **Audio meters** — per-channel output level meters along the bottom.
 
 ## Latency
 
-`lat ~Xms` per peer = sender block + effective jitter buffer + receiver
-block + resampler group delay (≈ taps/2 input frames at the sender's
-rate; defaults to 80 taps so ~0.83 ms at 48 kHz). Doesn't include
-actual network transit (would need NTP-grade synced clocks); on a LAN
-it's negligible vs. the buffer + block components. The sender block
-comes from the DESC packet's reported period and sample rate.
+The figure shown per sender is the time from the sender plug-in's input
+to this plug-in's output:
+
+    sender block + buffer + receiver block + resampler group delay
+
+The buffer term is the depth *actually held*, averaged over about a
+second on the audio thread — not the setting or the target. The two
+differ whenever the buffer is being deepened or given back, which takes
+tens of seconds; during that time the line shows both (`now -> target`).
+The resampler adds ≈ taps/2 input frames (80 taps, ~0.83 ms at 48 kHz);
+the sender block comes from the DESC packet's period and sample rate.
+
+Not included, because the receiver can't measure them: the network
+transit itself (would need synchronised clocks; about 1 ms on a LAN, a
+few ms on Wi-Fi) and each host's own audio interface latency.
 
 ## Adaptive jitter buffer (the algorithm)
 
@@ -145,9 +156,26 @@ buffer larger for a long while, on the assumption the cause recurs.
 
 ## Wi-Fi mode (robust)
 
-Off by default, and with it off none of the following runs — the
-receiver behaves exactly as described above. Switched on, it changes
-four things, all on the receiver; the sender only answers requests.
+Automatic, per sender. A stream starts on the plain path described
+above and stays there for as long as its link is clean, so a wired
+network keeps the latency of the jitter floor. The receiver switches a
+stream to Wi-Fi mode when it sees
+
+- a lost packet (a gap in the frame count of up to a second), or
+- arrival jitter of 10 ms or more in two separate 2-second windows of
+  the last ~30 s, or a single delay spike of 30 ms or more,
+
+and back once none of that has happened for two minutes. Neither switch
+interrupts the audio: only the buffer target moves and the depth follows
+gradually (~10 s time constant up, ~30 s down). The one exception is a
+stream that is still muted right after connecting, which simply buffers
+again at the new depth. While a stream is on the plain path the receiver
+still measures jitter and sends the once-a-second keep-alive, so the
+sender's resend history is already running when the first packet goes
+missing.
+
+In Wi-Fi mode four things change, all on the receiver; the sender only
+answers requests.
 
 **Lost packets are requested again.** A gap in the frame count is
 zero-filled as before, but also recorded as a *hole*. The receiver sends

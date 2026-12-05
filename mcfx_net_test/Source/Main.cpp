@@ -43,7 +43,10 @@
     --net-stall-ms M     ... for M ms, then delivers everything it held
     --net-stall-drop 1   ... or drops what it held instead
     --seed N             RNG seed (default 1)
-    --robust 1           receiver in robust (Wi-Fi) mode
+    --impair-from-s T    link is clean until T seconds into the run
+    --impair-until-s T   link is clean again from T seconds on
+    --robust M           receiver robust (Wi-Fi) mode: 0 off, 1 on, 2 auto
+    --auto-release-s T   auto mode: clean time before robust mode goes off
     --jitter-floor-ms N  receiver jitter floor
 
   Pacing: every audio block is scheduled by `std::chrono::steady_clock`
@@ -138,7 +141,10 @@ struct Options
     double       netStallMs     = 0.0;
     int          netStallDrop   = 0;
     int          seed           = 1;
-    int          robust         = 0;
+    int          robust         = 0;      // 0 off, 1 on, 2 auto
+    double       impairFromSec  = 0.0;
+    double       impairUntilSec = 0.0;    // 0 = to the end of the run
+    double       autoReleaseSec = -1.0;   // -1 = leave the default
     int          jitterFloorMs  = -1;     // -1 = leave the default
     bool impaired() const
     {
@@ -194,6 +200,9 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--net-stall-drop")  { if (! need (++i)) return false; o.netStallDrop = std::atoi (argv[i]); }
         else if (a == "--seed")            { if (! need (++i)) return false; o.seed = std::atoi (argv[i]); }
         else if (a == "--robust")          { if (! need (++i)) return false; o.robust = std::atoi (argv[i]); }
+        else if (a == "--impair-from-s")   { if (! need (++i)) return false; o.impairFromSec = std::atof (argv[i]); }
+        else if (a == "--impair-until-s")  { if (! need (++i)) return false; o.impairUntilSec = std::atof (argv[i]); }
+        else if (a == "--auto-release-s")  { if (! need (++i)) return false; o.autoReleaseSec = std::atof (argv[i]); }
         else if (a == "--jitter-floor-ms") { if (! need (++i)) return false; o.jitterFloorMs = std::atoi (argv[i]); }
         else if (a == "--metrics-out")     { if (! need (++i)) return false; o.metricsOut = argv[i]; }
         else if (a == "-v" || a == "--verbose") { o.verbose = true; }
@@ -319,8 +328,12 @@ private:
                     const double now = secSince();
 
                     const uint8_t ptype = (n > 4) ? buf[4] : 0;
+                    // Handshake packets, and everything outside the
+                    // --impair-from-s .. --impair-until-s window, pass untouched.
                     const bool handshake = (ptype == PT_INVITE || ptype == PT_UNINVITE
-                                            || ptype == PT_INVITE_ACK);
+                                            || ptype == PT_INVITE_ACK)
+                                        || now < opts.impairFromSec
+                                        || (opts.impairUntilSec > 0.0 && now >= opts.impairUntilSec);
                     double release = now;
                     if (! handshake)
                     {
@@ -432,7 +445,10 @@ struct Driver
     uint64_t finalRecovered = 0, finalLost = 0, finalStarved = 0, finalNacksSent = 0;
     uint64_t finalRetxPackets = 0, finalNacksReceived = 0;
     int      finalJitterMs = 0, finalEffectiveBufMs = 0, finalAutoExtraMs = 0;
-    int      finalLatencyMs = 0;
+    int      finalLatencyMs = 0, finalMeasuredBufMs = -1;
+    bool     finalRobustActive = false;
+    double   robustOnAtSec = -1.0, robustOffAtSec = -1.0;   // first switch on / last switch off
+    bool     robustWasOn = false;
     uint32_t finalFastModeEntries = 0;
     bool     finalFastModeActive  = false;
     int      finalFillFrames      = 0;
@@ -459,7 +475,10 @@ struct Driver
                             opts.channels, SF_FLOAT32);
 
         if (opts.jitterFloorMs >= 0) recv.setJitterFloorMs (opts.jitterFloorMs);
-        recv.setRobustMode (opts.robust != 0);
+        recv.setRobustMode (opts.robust == 2 ? RecvStream::RobustMode::Auto
+                          : opts.robust != 0 ? RecvStream::RobustMode::On
+                                             : RecvStream::RobustMode::Off);
+        if (opts.autoReleaseSec >= 0.0) recv.setAutoReleaseSeconds (opts.autoReleaseSec);
 
         // With impairment requested, the stream goes through the proxy.
         int targetPort = recvPort;
@@ -716,6 +735,9 @@ struct Driver
                     trace.push_back (rec);
 
                     if (p.primed) peerEverPrimed = true;
+                    if (p.robustActive && robustOnAtSec < 0.0) robustOnAtSec = t;
+                    if (robustWasOn && ! p.robustActive)       robustOffAtSec = t;
+                    robustWasOn = p.robustActive;
                     if (p.fillFrames > peakFillFrames)
                         peakFillFrames = p.fillFrames;
 
@@ -773,6 +795,8 @@ struct Driver
             finalEffectiveBufMs = p.effectiveBufMs;
             finalAutoExtraMs    = p.autoExtraMs;
             finalLatencyMs      = p.totalLatencyMs;
+            finalMeasuredBufMs  = p.measuredBufMs;
+            finalRobustActive   = p.robustActive;
         }
         finalRetxPackets   = send.getRetransmittedPackets();
         finalNacksReceived = send.getNacksReceived();
@@ -1158,6 +1182,10 @@ void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
     // Robust-mode / impairment metrics. dropout_ms and clicks are -1 unless
     // the run was impaired (they need the whole run captured).
     root->setProperty ("robust",               d.opts.robust != 0);
+    root->setProperty ("robust_active",        d.finalRobustActive);
+    root->setProperty ("robust_on_at_sec",     d.robustOnAtSec);
+    root->setProperty ("robust_off_at_sec",    d.robustOffAtSec);
+    root->setProperty ("measured_buf_ms",      d.finalMeasuredBufMs);
     root->setProperty ("dropout_ms",           dropoutMs);
     root->setProperty ("clicks",               clicks);
     root->setProperty ("recovered_frames",     (juce::int64) d.finalRecovered);
@@ -1346,6 +1374,10 @@ int main (int argc, char** argv)
               << "\n";
     if (opts.impaired() || opts.robust)
         std::cerr << "NET robust=" << opts.robust
+                  << " active=" << (d.finalRobustActive ? 1 : 0)
+                  << " onAt=" << d.robustOnAtSec
+                  << " offAt=" << d.robustOffAtSec
+                  << " measBufMs=" << d.finalMeasuredBufMs
                   << " dropoutMs=" << dropoutMs
                   << " clicks=" << clicks
                   << " gapFrames=" << d.finalGapFrames

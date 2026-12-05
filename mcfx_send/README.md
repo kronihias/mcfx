@@ -63,8 +63,8 @@ LAN-first, defined in
 - INVITE / UNINVITE / INVITE_ACK: control packets for the handshake. The
   INVITE carries the inviter's listening UDP port and a SHA-256 hash of
   the inviter's password.
-- NACK: sent by a receiver in Wi-Fi mode. Lists up to 32 missing frame
-  ranges; with none it is a once-a-second keep-alive. See
+- NACK: sent by a receiver. Lists up to 32 missing frame ranges (only
+  in Wi-Fi mode); with none it is a once-a-second keep-alive. See
   [Retransmission](#retransmission).
 
 Header flags: `0x01` last packet of a period, `0x04` (DESC/DATA) this
@@ -169,7 +169,8 @@ user is now driving.
 
 Driven entirely by the receiver's
 [Wi-Fi mode](../mcfx_receive/README.md#wi-fi-mode-robust); there is no
-setting on the sender. The first NACK from an active target makes the
+setting on the sender, and the receiver switches the mode by itself.
+The first NACK (or keep-alive) from an active target makes the
 sender allocate a history of the last 0.7 s of DATA packets and start
 recording into it. A NACK's frame ranges are queued for the SendThread,
 which resends the matching packets (flagged as resends, oldest first,

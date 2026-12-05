@@ -531,6 +531,60 @@ def test_robust_sender_stall_recovers(stall_ms, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Automatic robust mode (--robust 2), which is what the plug-in runs: each
+# stream starts on the plain low-latency path and switches itself to robust
+# mode when its link shows loss or jitter, and back once it is clean.
+# ---------------------------------------------------------------------------
+
+@_retry_once
+def test_auto_mode_stays_off_on_clean_link(tmp_path):
+    """A clean link must keep the plain path and its latency: no switch, no
+    resends, buffer at the floor, and the reported latency built on the
+    buffer depth actually held."""
+    m = run_loopback("passthrough", 15, tmp_path / "m.json", robust=2)
+    assert m["measured_fundamental_hz"] == pytest.approx(1000.0, abs=2.0)
+    assert not m["robust_active"] and m["robust_on_at_sec"] < 0, \
+        f"auto mode switched on at {m['robust_on_at_sec']} s on a clean link"
+    assert m["nacks_sent"] == 0 and m["retx_packets"] == 0
+    assert m["effective_buf_ms"] == 25
+    assert abs(m["measured_buf_ms"] - m["effective_buf_ms"]) <= 5, \
+        f"held {m['measured_buf_ms']} ms vs target {m['effective_buf_ms']} ms"
+    assert m["latency_ms"] <= 40
+
+
+@_retry_once
+def test_auto_mode_switches_on_for_wifi_like_link(tmp_path):
+    """Same link as test_robust_beats_legacy_on_wifi_like_link: auto mode
+    has to end up as good as robust mode forced on."""
+    m = run_loopback("wifi", 30, tmp_path / "m.json", robust=2)
+    assert m["robust_active"]
+    assert m["clicks"] <= 8, f"{m['clicks']} clicks"
+    assert m["dropout_ms"] <= 100, f"{m['dropout_ms']} ms silent"
+
+
+@_retry_once
+def test_auto_mode_switches_on_midstream_and_off_again(tmp_path):
+    """Clean for 8 s, Wi-Fi-like for 12 s, clean again. The stream switches
+    over when the link turns bad without re-buffering, recovers what gets
+    lost from then on, and returns to the plain path afterwards (jitter
+    peak hold ~32 s + the clean time, shortened here to 5 s). While the
+    buffer is still being given back, the reported latency follows the
+    depth actually held, not the target."""
+    m = run_loopback("wifi", 70, tmp_path / "m.json", robust=2,
+                     impair_from_s=8, impair_until_s=20, auto_release_s=5)
+    assert 8 <= m["robust_on_at_sec"] <= 11.5, \
+        f"switched on at {m['robust_on_at_sec']} s, link went bad at 8 s"
+    assert m["robust_off_at_sec"] > 20 and not m["robust_active"], \
+        f"did not switch off again (off at {m['robust_off_at_sec']} s)"
+    assert m["underruns"] <= 2, "switching over re-buffered the stream"
+    assert m["recovered_frames"] >= 0.9 * m["gap_frames"]
+    assert m["dropout_ms"] <= 300, f"{m['dropout_ms']} ms silent"
+    assert m["measured_buf_ms"] > m["effective_buf_ms"], \
+        "buffer should still be on its way down at the end of the run"
+    assert m["latency_ms"] >= m["measured_buf_ms"]
+
+
+# ---------------------------------------------------------------------------
 # Soak — env-gated; only runs when explicitly requested.
 # ---------------------------------------------------------------------------
 

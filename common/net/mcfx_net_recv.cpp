@@ -57,6 +57,15 @@ constexpr int kRecvRejectKeepMs     = 30000;
 constexpr int    kRobustMinMs          = 60;
 constexpr int    kRobustMaxMs          = 300;
 constexpr int    kRobustRetxMarginMs   = 40;
+// Auto mode. A stream goes robust when its link shows it needs it: any lost
+// packet, arrival jitter of kAutoEngageJitterSec in two separate jitter
+// buckets (i.e. not a one-off), or a single delay spike of
+// kAutoEngageSpikeSec. A wired LAN stays well under 1-2 ms and loses
+// nothing, so it never trips. It goes back once none of that (nor a
+// starved block) has been seen for autoReleaseSec; the jitter estimate
+// itself holds its peaks for ~30 s on top of that.
+constexpr double kAutoEngageJitterSec  = 0.010;
+constexpr double kAutoEngageSpikeSec   = 0.030;
 constexpr double kNackFirstRtoSec      = 0.015;
 constexpr double kNackMaxRtoSec        = 0.120;
 constexpr int    kNackMaxTries         = 10;
@@ -197,9 +206,43 @@ struct RecvStream::PeerStream
 
     // ---- Robust (Wi-Fi) mode state ---------------------------------------
     //
+    // Robust mode is on for this stream: forced by RobustMode::On, or
+    // decided per stream in Auto. Read by NetThread and the audio thread.
+    std::atomic<bool> robustOn { false };
+    // Auto mode, NetThread: when the link last looked impaired (steady
+    // clock), and the starvedFrames value that was current then.
+    double   lastImpairSec = 0.0;
+    uint64_t starvedSeen   = 0;
+
     // Jitter-derived buffer target in ms; 0 while robust mode is off. Acts
     // as a second floor in recomputeBuffer().
     std::atomic<int> robustTargetMs { 0 };
+
+    // Switch robust mode for this stream without interrupting it: only the
+    // buffer target moves, and the audio thread slews the actual depth to
+    // it (see prefillSmoothFrames).
+    void setRobust (bool on, int floorMs, double steadyNowSec) noexcept
+    {
+        robustOn.store (on, std::memory_order_relaxed);
+        robustTargetMs.store (on ? kRobustMinMs : 0, std::memory_order_relaxed);
+        lastImpairSec = steadyNowSec;
+        starvedSeen   = starvedFrames.load (std::memory_order_relaxed);
+        recomputeBuffer (floorMs);
+        // Still muted after (re)priming: the un-mute waits for a steady
+        // rate loop, which a slewing buffer target would hold off for
+        // seconds. Nothing is audible yet, so buffer again at the new
+        // depth instead. (rcMuteActive belongs to the audio thread; a
+        // stale read only picks the other, equally valid, way to switch.)
+        if (on && rcMuteActive)
+            primed.store (false, std::memory_order_release);
+    }
+
+    // Ring fill as the audio thread finds it at the start of a block,
+    // averaged over ~1 s (audio thread only; < 0 = not yet measured), and
+    // the same as a buffer depth in ms for the UI: what effectiveBufMs
+    // aims for, as actually held.
+    double           fillAvgFrames = -1.0;
+    std::atomic<int> measuredBufMs { -1 };
 
     // Frame ranges the ring is missing behind writeFramePos: zero-filled
     // when the gap was seen, overwritten if the packet turns up (late or
@@ -274,6 +317,14 @@ struct RecvStream::PeerStream
         for (const auto& b : jitterBuckets)
             if (b.peak > peak) peak = b.peak;
         return peak;
+    }
+
+    int jitterBucketsOver (double sec) const noexcept
+    {
+        int n = 0;
+        for (const auto& b : jitterBuckets)
+            if (b.peak >= sec) ++n;
+        return n;
     }
 
     // Frames the audio thread may be reading right now, counted from the
@@ -880,9 +931,14 @@ void RecvStream::setJitterFloorMs (int ms) noexcept
     }
 }
 
-void RecvStream::setRobustMode (bool on) noexcept
+void RecvStream::setRobustMode (RobustMode mode) noexcept
 {
-    if (robustMode.exchange (on, std::memory_order_acq_rel) == on) return;
+    if (robustMode.exchange (static_cast<int> (mode), std::memory_order_acq_rel)
+            == static_cast<int> (mode))
+        return;
+    // Auto starts every stream on the plain path and lets it earn robust
+    // mode; Off / On force it.
+    const bool on = (mode == RobustMode::On);
 
     std::shared_ptr<PeerList> snap;
     {
@@ -895,9 +951,11 @@ void RecvStream::setRobustMode (bool on) noexcept
     for (auto& p : *snap)
     {
         if (! p) continue;
+        if (p->robustOn.load (std::memory_order_relaxed) == on) continue;
         // On: start from the minimum target; serviceRobust() raises it as
         // jitter is measured. Off: back to the plain floor. Either way the
         // buffer depth changes like a user edit of the floor does.
+        p->robustOn.store (on, std::memory_order_relaxed);
         p->robustTargetMs.store (on ? kRobustMinMs : 0, std::memory_order_relaxed);
         p->recomputeBuffer (floorMs);
 
@@ -956,7 +1014,13 @@ std::vector<RecvStream::PeerSnapshot> RecvStream::snapshotPeers() const
         // sums into the total budget.
         const int resampMs = (p->sampleRate > 0)
                                     ? ((p->resTaps / 2) * 1000) / p->sampleRate : 0;
-        s.totalLatencyMs = senderBlockMs + s.effectiveBufMs + recvBlockMs + resampMs;
+        // The buffer term is the depth actually held once the stream
+        // plays, so the figure stays true while the buffer is being
+        // deepened or given back.
+        s.measuredBufMs  = s.primed ? p->measuredBufMs.load (std::memory_order_relaxed) : -1;
+        s.totalLatencyMs = senderBlockMs
+                         + (s.measuredBufMs >= 0 ? s.measuredBufMs : s.effectiveBufMs)
+                         + recvBlockMs + resampMs;
         // Rate-loop snapshot. The doubles are written only by the audio
         // thread; the message-thread read here is a benign torn-read
         // (each is a single 8-byte aligned store on macOS x86_64 / ARM)
@@ -966,6 +1030,7 @@ std::vector<RecvStream::PeerSnapshot> RecvStream::snapshotPeers() const
         s.rcZ3            = p->rcZ3;
         s.rcNominalRatio  = p->rcNominalRatio;
         s.smoothedNetSpreadMs = p->smoothedNetSpreadSec * 1000.0;
+        s.robustActive      = p->robustOn.load (std::memory_order_relaxed);
         s.senderRetxCapable = p->senderRetxCapable;
         s.jitterMs          = p->jitterMs.load        (std::memory_order_relaxed);
         s.robustTargetMs    = p->robustTargetMs.load  (std::memory_order_relaxed);
@@ -1683,7 +1748,8 @@ void RecvStream::netRecvOnce()
 
     // Also before the wait: a hole has to be re-requested on time even when
     // nothing else arrives. The wait below caps how late that can be.
-    const bool robust = robustMode.load (std::memory_order_relaxed);
+    const bool robust = robustMode.load (std::memory_order_relaxed)
+                            != static_cast<int> (RobustMode::Off);
     if (robust) serviceRobust();
 
     if (! socket->waitUntilReady (true, robust ? 5 : 20)) return;
@@ -1788,10 +1854,56 @@ void RecvStream::serviceRobust() noexcept
     const double nowSec = std::chrono::duration<double> (
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const int floorMs = jitterFloorMs.load (std::memory_order_relaxed);
+    const auto mode = static_cast<RobustMode> (robustMode.load (std::memory_order_relaxed));
+    if (mode == RobustMode::Off) return;
 
     for (auto& p : *snap)
     {
         if (! p) continue;
+
+        // ---- Auto mode: does this stream's link need robust mode?
+        const double jitterSec = p->jitterPeakSec();
+        p->jitterMs.store ((int) std::lround (jitterSec * 1000.0), std::memory_order_relaxed);
+        bool on = p->robustOn.load (std::memory_order_relaxed);
+        if (mode == RobustMode::Auto)
+        {
+            const bool jittery = jitterSec >= kAutoEngageSpikeSec
+                              || p->jitterBucketsOver (kAutoEngageJitterSec) >= 2;
+            if (! on)
+            {
+                // (Packet loss switches it on from parsePacket.)
+                if (jittery)
+                {
+                    p->setRobust (true, floorMs, nowSec);
+                    on = true;
+                }
+            }
+            else
+            {
+                const uint64_t starved = p->starvedFrames.load (std::memory_order_relaxed);
+                if (! p->holes.empty() || jittery || starved != p->starvedSeen)
+                {
+                    p->lastImpairSec = nowSec;
+                    p->starvedSeen   = starved;
+                }
+                else if (nowSec - p->lastImpairSec
+                            >= autoReleaseSec.load (std::memory_order_relaxed))
+                {
+                    p->setRobust (false, floorMs, nowSec);
+                    on = false;
+                }
+            }
+        }
+
+        // The keep-alive goes out in Auto mode even while the stream is on
+        // the plain path: it keeps the sender recording its resend history,
+        // so the first loss after switching on can already be repaired.
+        if (! on)
+        {
+            if (p->senderRetxCapable && nowSec - p->lastNackSentSec >= kNackKeepAliveSec)
+                sendNack (*p, nullptr, 0);
+            continue;
+        }
 
         // ---- Holes: give up on the ones playout has reached, re-ask for
         //      the rest when their timer is due.
@@ -1872,12 +1984,10 @@ void RecvStream::serviceRobust() noexcept
             sendNack (*p, due, nDue);
 
         // ---- Buffer target from the measured arrival jitter, in 5 ms steps.
-        const double jitterSec = p->jitterPeakSec();
-        p->jitterMs.store ((int) std::lround (jitterSec * 1000.0), std::memory_order_relaxed);
         int target = (int) std::ceil ((1.5 * jitterSec * 1000.0 + kRobustRetxMarginMs) / 5.0) * 5;
         target = juce::jlimit (kRobustMinMs, kRobustMaxMs, target);
         // Robust mode may have been switched off while we were in here.
-        if (! robustMode.load (std::memory_order_relaxed)) target = 0;
+        if (! p->robustOn.load (std::memory_order_relaxed)) target = 0;
         if (target != p->robustTargetMs.load (std::memory_order_relaxed))
         {
             p->robustTargetMs.store (target, std::memory_order_relaxed);
@@ -1946,8 +2056,11 @@ RecvStream::PeerStream* RecvStream::findOrCreatePeer (uint32_t uid,
     entry->sampleRate    = outputSampleRate;
     entry->period        = juce::jmax (64, outputBlockSize);
     entry->holes.reserve (kMaxHoles);
-    if (robustMode.load (std::memory_order_relaxed))
+    if (robustMode.load (std::memory_order_relaxed) == static_cast<int> (RobustMode::On))
+    {
+        entry->robustOn.store (true, std::memory_order_relaxed);
         entry->robustTargetMs.store (kRobustMinMs, std::memory_order_relaxed);
+    }
     entry->recomputeBuffer (jitterFloorMs.load (std::memory_order_relaxed));
 
     // Ring sized at 8 sender periods of headroom — enough to handle a
@@ -2051,7 +2164,8 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
     if (hdr.ptype == PT_DESC || hdr.ptype == PT_DATA)
         peer->senderRetxCapable = (hdr.flags & HF_RETX_CAPABLE) != 0;
 
-    const bool robust = robustMode.load (std::memory_order_relaxed);
+    const auto robustModeNow = static_cast<RobustMode> (robustMode.load (std::memory_order_relaxed));
+    bool robust = peer->robustOn.load (std::memory_order_relaxed);
     // Holes recorded before robust mode was switched off are of no use
     // once it comes back on.
     if (! robust && ! peer->holes.empty())
@@ -2169,10 +2283,11 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
     }
     const uint64_t endFrame   = startFrame + static_cast<uint64_t> (frames);
 
-    // Robust mode: feed the arrival-jitter estimator with every original
-    // transmission. A resend carries its original timestamp and would read
-    // as a packet that took the whole recovery time to arrive.
-    if (robust && (hdr.flags & HF_RETRANSMIT) == 0)
+    // Feed the arrival-jitter estimator with every original transmission
+    // (Auto mode watches it on the plain path too). A resend carries its
+    // original timestamp and would read as a packet that took the whole
+    // recovery time to arrive.
+    if (robustModeNow != RobustMode::Off && (hdr.flags & HF_RETRANSMIT) == 0)
         peer->noteArrival (arrivalSec, data.tx_us);
 
     // Robust mode: the audio thread gave up waiting for this stream (see
@@ -2364,6 +2479,17 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
         // Robust mode doesn't grow the buffer here: it records the hole
         // and asks the sender for it. The buffer only grows if the hole is
         // still open when playout reaches it (see serviceRobust).
+        //
+        // Auto mode: a lost packet is all the evidence it takes. Switch
+        // this stream to robust mode here so this very gap is asked for.
+        if (! robust && robustModeNow == RobustMode::Auto
+            && gap <= static_cast<uint64_t> (peer->sampleRate))
+        {
+            peer->setRobust (true, jitterFloorMs.load (std::memory_order_relaxed), arrivalSec);
+            robust = true;
+        }
+        if (robust) peer->lastImpairSec = arrivalSec;
+
         if (! robust)
         {
             const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
@@ -2524,7 +2650,6 @@ void RecvStream::pullAndMix (float* const* out,
 
     const int floorMs = jitterFloorMs.load (std::memory_order_relaxed);
     const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
-    const bool robust = robustMode.load (std::memory_order_relaxed);
 
     // ---------------------------------------------------------------------
     // Anticipative-render detection. REAPER (and a few other hosts) can
@@ -2609,6 +2734,7 @@ void RecvStream::pullAndMix (float* const* out,
         p->maybeDecay (floorMs, nowSec);
 
         if (! p->primed.load (std::memory_order_acquire)) continue;
+        const bool robust = p->robustOn.load (std::memory_order_relaxed);
 
         const int chans  = p->nchan;
         const int mixCh  = juce::jmin (chans, outputChannels);
@@ -2711,6 +2837,7 @@ void RecvStream::pullAndMix (float* const* out,
             p->resetRateLoop();
             p->setLoopBw (0.5);
             p->rcInited = true;
+            p->fillAvgFrames = -1.0;
             p->rcBlocksSinceLock = 0;
             p->dllAudioPrimed   = false;
             p->dllAudioSnapsSeen = 0;
@@ -2739,6 +2866,22 @@ void RecvStream::pullAndMix (float* const* out,
             // first second post-prime are treated as transient
             // convergence artifacts and won't bump autoExtra.
             p->rcPrimeTimeSec = nowSec;
+        }
+
+        // Buffer depth actually held, for the latency readout: ~1 s average
+        // of the fill found at the start of each block, less the half
+        // sender period it swings by (cf. loopTarget).
+        {
+            const double a = (outputBlockSize > 0 && outputSampleRate > 0)
+                ? (1.0 - std::exp (-(double) outputBlockSize / (double) outputSampleRate))
+                : 1.3e-3;
+            if (p->fillAvgFrames < 0.0) p->fillAvgFrames = (double) fillNow;
+            else                        p->fillAvgFrames += a * ((double) fillNow - p->fillAvgFrames);
+            if (p->sampleRate > 0)
+                p->measuredBufMs.store (
+                    juce::jmax (0, (int) std::lround ((p->fillAvgFrames - (double) p->period / 2.0)
+                                                      * 1000.0 / (double) p->sampleRate)),
+                    std::memory_order_relaxed);
         }
 
         // Snapshot the latest DLL anchor and shift our two-anchor pair

@@ -80,8 +80,7 @@ public:
     void setJitterFloorMs (int ms) noexcept;
     int  getJitterFloorMs() const noexcept { return jitterFloorMs.load (std::memory_order_relaxed); }
 
-    // Robust (Wi-Fi) mode. Off by default; with it off the receiver behaves
-    // exactly as it always has. With it on, the receiver trades latency for
+    // Robust (Wi-Fi) mode. Per stream, the receiver trades latency for
     // resilience on lossy / bursty links:
     //   * missing packets are requested again from the sender (PT_NACK) and
     //     slotted into the ring when they arrive, as are merely late ones;
@@ -91,8 +90,21 @@ public:
     //     instead of dropping the stream and re-buffering.
     // Retransmission needs a sender that advertises HF_RETX_CAPABLE; with an
     // older sender the other two still apply.
-    void setRobustMode (bool on) noexcept;
-    bool getRobustMode() const noexcept { return robustMode.load (std::memory_order_relaxed); }
+    //
+    // Auto (the default) leaves a stream on the plain low-latency path
+    // until its link shows packet loss or arrival jitter, switches robust
+    // mode on for that stream without interrupting it (the buffer deepens
+    // gradually), and switches it off again once the link has been clean
+    // for a while. Off / On force it for every stream.
+    enum class RobustMode : int { Off = 0, On = 1, Auto = 2 };
+    void setRobustMode (RobustMode mode) noexcept;
+    RobustMode getRobustMode() const noexcept
+    {
+        return static_cast<RobustMode> (robustMode.load (std::memory_order_relaxed));
+    }
+    // Auto mode: how long a link has to stay clean before robust mode is
+    // switched off again. Tuning / test hook; default 120 s.
+    void setAutoReleaseSeconds (double sec) noexcept { autoReleaseSec.store (sec, std::memory_order_relaxed); }
 
     // ----- Bidirectional connect -------------------------------------------
 
@@ -209,12 +221,18 @@ public:
         uint64_t     underruns;       // audio-thread reads with empty buffer
         bool         primed;
         int          fillFrames;      // current read-ahead in the ring
-        int          effectiveBufMs;  // floor + auto extra applied right now
+        int          effectiveBufMs;  // buffer depth aimed for right now (floor, robust target, auto extra)
+        // Buffer depth actually held, averaged over ~1 s on the audio
+        // thread. Follows effectiveBufMs with a lag while the buffer is
+        // being deepened or given back; -1 until the stream plays.
+        int          measuredBufMs;
         int          autoExtraMs;     // per-peer adaptive headroom on top of the floor
-        // Estimated total one-way latency: sender block + jitter buffer +
-        // receiver block. Doesn't include actual network transit (which
-        // would need synchronised clocks); on a LAN this is the dominant
-        // component and is a good "how delayed is this audio" indicator.
+        // One-way latency from the sender plug-in's input to this
+        // plug-in's output: sender block + buffer actually held
+        // (measuredBufMs; the target while not playing) + receiver block
+        // + resampler. Doesn't include network transit (which would need
+        // synchronised clocks; on a LAN ~1 ms) or either host's own audio
+        // I/O latency.
         int          totalLatencyMs;
         // Rate-control loop state — exposed so the loopback test driver
         // can verify that clock-drift compensation actually converges to
@@ -238,7 +256,8 @@ public:
         // useful proxy for network jitter health, and changes signal
         // path-quality changes. Reported in milliseconds.
         double       smoothedNetSpreadMs;
-        // Robust-mode telemetry (all zero with robust mode off).
+        // Robust-mode telemetry.
+        bool         robustActive;       // robust mode is on for this stream right now
         bool         senderRetxCapable;  // sender advertises HF_RETX_CAPABLE
         int          jitterMs;           // peak arrival jitter over the last ~30 s
         int          robustTargetMs;     // jitter-derived buffer target, 0 = off
@@ -345,7 +364,8 @@ private:
     // lock-free read on the audio thread.
     std::atomic<int> jitterFloorMs { 25 };
 
-    std::atomic<bool> robustMode { false };
+    std::atomic<int>    robustMode { static_cast<int> (RobustMode::Auto) };
+    std::atomic<double> autoReleaseSec { 120.0 };
 
     // Anticipative-render detection (audio thread only — single producer/
     // consumer of these). Some hosts (REAPER's anticipative-FX setting)
