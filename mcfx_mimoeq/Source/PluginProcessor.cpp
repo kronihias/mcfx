@@ -46,6 +46,12 @@ Mcfx_mimoeqAudioProcessor::Mcfx_mimoeqAudioProcessor()
         apvts.addParameterListener(prefix + "Q", this);
         apvts.addParameterListener(prefix + "Gain", this);
         apvts.addParameterListener(prefix + "Enable", this);
+
+        const size_t base = (size_t) (i - 1) * 4;
+        rawParams_[base + 0] = apvts.getRawParameterValue(prefix + "Freq");
+        rawParams_[base + 1] = apvts.getRawParameterValue(prefix + "Q");
+        rawParams_[base + 2] = apvts.getRawParameterValue(prefix + "Gain");
+        rawParams_[base + 3] = apvts.getRawParameterValue(prefix + "Enable");
     }
 
     // Default 6 bands like mcfx_filter: HP, low shelf, peak1, peak2, high shelf, LP
@@ -164,9 +170,37 @@ uint32 Mcfx_mimoeqAudioProcessor::computeLatencySignature() const
     return sig;
 }
 
+void Mcfx_mimoeqAudioProcessor::syncStaging()
+{
+    auto* st = latestState_;
+    if (st == nullptr)
+        return;
+
+    // Parameter copies only (the designs were done when the model changed),
+    // so the lock the audio thread try-locks is held briefly.
+    const SpinLock::ScopedLockType sl(st->stagingLock);
+    st->stagingDiag.syncParametersFrom(diagonalChain_);
+    for (auto& kv : st->stagingPaths)
+    {
+        auto it = pathChains_.find(kv.first);
+        if (it != pathChains_.end())
+            kv.second->syncParametersFrom(*it->second);
+    }
+    st->stagingGen = modelGen_;
+    st->stagingDirty.store(true, std::memory_order_release);
+}
+
+void Mcfx_mimoeqAudioProcessor::handleAsyncUpdate()
+{
+    flushAutomationToModel();
+    if (rebuildQueued_.exchange(false, std::memory_order_acquire))
+        rebuildProcessingChains();
+}
+
 void Mcfx_mimoeqAudioProcessor::requestParameterSync()
 {
-    needsParamSync_.store(true, std::memory_order_release);
+    const ScopedLock sl(modelLock_);
+    syncStaging();
 
     // The lightweight sync copies parameters (incl. a band's enabled flag) to
     // the processing chains, but latency accounting and the compensation
@@ -174,11 +208,19 @@ void Mcfx_mimoeqAudioProcessor::requestParameterSync()
     // switching off an FIR band stopped its delay in the audio while the old
     // latency stayed reported, and the other channels stayed delayed to match.
     if (computeLatencySignature() != latencySignatureAtRebuild_.load(std::memory_order_acquire))
+    {
+        rebuildQueued_.store(true, std::memory_order_release);
         triggerAsyncUpdate();
+    }
 }
 
 void Mcfx_mimoeqAudioProcessor::rebuildProcessingChains()
 {
+    const ScopedLock sl(modelLock_);
+
+    // Host automation not yet in the model belongs in the state built below.
+    applyPendingAutomationToModel();
+
     // Clean up garbage from previous swap (safe: called on GUI/host thread)
     delete garbageState_.exchange(nullptr, std::memory_order_acquire);
 
@@ -199,6 +241,8 @@ void Mcfx_mimoeqAudioProcessor::rebuildProcessingChains()
             chChain->prepare(currentSampleRate_, currentBlockSize_);
             newState->diagChannelChains.add(chChain);
         }
+        newState->stagingDiag.fromJson(diagJson, currentSampleRate_);
+        newState->stagingDiag.prepare(currentSampleRate_, currentBlockSize_);
     }
 
     // Build shared detectors for linked dynamic diagonal bands. Each drives the
@@ -225,14 +269,19 @@ void Mcfx_mimoeqAudioProcessor::rebuildProcessingChains()
     {
         auto* srcChain = kv.second;
         auto* copy = new EqChain();
+        auto* staging = new EqChain();
         if (srcChain->getNumBands() > 0)
         {
             var pathJson = srcChain->toJson();
             copy->fromJson(pathJson, currentSampleRate_);
+            staging->fromJson(pathJson, currentSampleRate_);
         }
         copy->prepare(currentSampleRate_, currentBlockSize_);
+        staging->prepare(currentSampleRate_, currentBlockSize_);
         newState->ownedPathChains.add(copy);
         newState->pathChains[kv.first] = copy;
+        newState->ownedStagingPaths.add(staging);
+        newState->stagingPaths[kv.first] = staging;
     }
 
     // --- Latency accounting + cross-path compensation ---
@@ -304,6 +353,12 @@ void Mcfx_mimoeqAudioProcessor::rebuildProcessingChains()
         lastReportedLatency_ = G;
     }
 
+    // The first block on this state runs one hand-over: it picks up host
+    // automation that changed while the state was being built.
+    newState->stagingGen = modelGen_;
+    newState->stagingDirty.store(true, std::memory_order_release);
+    latestState_ = newState;
+
     // Publish lock-free — audio thread will pick up on next buffer
     auto* oldPending = pendingState_.exchange(newState, std::memory_order_release);
     delete oldPending;  // discard unconsumed pending state (if any)
@@ -319,6 +374,7 @@ EqChain* Mcfx_mimoeqAudioProcessor::getChainForPath(int inCh, int outCh)
 
 EqChain* Mcfx_mimoeqAudioProcessor::getOrCreateChainForPath(int inCh, int outCh)
 {
+    const ScopedLock sl(modelLock_);
     auto it = pathChains_.find({inCh, outCh});
     if (it != pathChains_.end())
         return it->second;
@@ -332,6 +388,7 @@ EqChain* Mcfx_mimoeqAudioProcessor::getOrCreateChainForPath(int inCh, int outCh)
 
 bool Mcfx_mimoeqAudioProcessor::removePathChain(int inCh, int outCh)
 {
+    const ScopedLock sl(modelLock_);
     auto it = pathChains_.find({inCh, outCh});
     if (it == pathChains_.end())
         return false;
@@ -351,37 +408,106 @@ std::vector<PathKey> Mcfx_mimoeqAudioProcessor::getPathKeys() const
     return keys;
 }
 
+void Mcfx_mimoeqAudioProcessor::applyAutomatedParam(EqBand& band, int param, float value)
+{
+    // Freq/Q/gain only apply to the band types that use them.
+    switch (param)
+    {
+        case 0: if (band.getType() == EqBandType::IIR) band.setFrequency(value); break;
+        case 1: if (band.getType() == EqBandType::IIR) band.setQ(value); break;
+        case 2: if (band.getType() == EqBandType::IIR || band.getType() == EqBandType::Gain)
+                    band.setGainDB(value);
+                break;
+        case 3: band.setEnabled(value >= 0.5f); break;
+        default: break;
+    }
+}
+
 void Mcfx_mimoeqAudioProcessor::doParamSyncIfNeeded()
 {
-    if (needsParamSync_.exchange(false, std::memory_order_acquire))
+    auto* st = activeState_;
+    if (st == nullptr)
+        return;
+
+    bool changed = false;
+
+    // 1. Parameters handed over from the model (GUI edits, state restore).
+    if (st->stagingDirty.load(std::memory_order_acquire))
     {
-        if (activeState_ != nullptr)
+        const SpinLock::ScopedTryLockType sl(st->stagingLock);
+        if (sl.isLocked())
         {
-            // Sync diagonal chain parameters to per-channel processing copies.
-            for (int ch = 0; ch < activeState_->diagChannelChains.size(); ++ch)
-                activeState_->diagChannelChains[ch]->syncParametersFrom(diagonalChain_);
+            st->stagingDirty.store(false, std::memory_order_release);
 
-            // Sync MIMO path chain parameters to per-path processing copies.
-            for (auto& kv : activeState_->pathChains)
+            for (auto* chain : st->diagChannelChains)
+                chain->syncParametersFrom(st->stagingDiag);
+
+            for (auto& kv : st->pathChains)
             {
-                auto* modelChain = getChainForPath(kv.first.first, kv.first.second);
-                if (modelChain != nullptr)
-                    kv.second->syncParametersFrom(*modelChain);
+                auto it = st->stagingPaths.find(kv.first);
+                if (it != st->stagingPaths.end())
+                    kv.second->syncParametersFrom(*it->second);
             }
 
-            // Refresh linked dynamic detector params from the model (threshold/range/
-            // attack/release/auto/freq/Q can all change via the lightweight sync path).
-            for (auto* det : activeState_->diagLinkedDyn)
+            // A staged value can be older than host automation this thread
+            // has already applied: put those back on top.
+            for (int i = 0; i < kMimoEqNumAutomatedParams; ++i)
+                if (st->stagingGen[(size_t) i] != autoGen_[(size_t) i].load(std::memory_order_acquire))
+                    audioDirty_[(size_t) (i / 4)].fetch_or((uint8) (1 << (i % 4)), std::memory_order_release);
+
+            changed = true;
+        }
+    }
+
+    // 2. Host automation, straight from the parameter values.
+    for (int b = 0; b < kMaxAutomatedBands; ++b)
+    {
+        if (audioDirty_[(size_t) b].load(std::memory_order_relaxed) == 0)
+            continue;
+        const uint8 bits = audioDirty_[(size_t) b].exchange(0, std::memory_order_acquire);
+        if (st->diagChannelChains.isEmpty())
+            continue;
+        auto* first = st->diagChannelChains[0]->getBand(b);
+        if (first == nullptr)
+            continue;
+
+        for (int p = 0; p < 4; ++p)
+        {
+            if ((bits & (1 << p)) == 0)
+                continue;
+            const float v = rawParams_[(size_t) (b * 4 + p)]->load(std::memory_order_relaxed);
+            if (p == 3)
             {
-                auto* band = diagonalChain_.getBand(det->getBandIndex());
-                if (band != nullptr)
-                    det->setParams(band->getIIRSubType(), band->getFrequency(), band->getQ(),
-                                   band->getDynThresholdDB(), band->getDynRangeDB(),
-                                   band->getDynAttackMs(), band->getDynReleaseMs(),
-                                   band->getDynAuto(),
-                                   band->getDynRatio(), band->getDynKneeDB(),
-                                   band->isDynamicBroadband());
+                for (auto* chain : st->diagChannelChains)
+                    if (auto* band = chain->getBand(b))
+                        band->setEnabled(v >= 0.5f);
             }
+            else
+            {
+                // Design once, then copy: some filter types are costly to design.
+                applyAutomatedParam(*first, p, v);
+                for (int ch = 1; ch < st->diagChannelChains.size(); ++ch)
+                    if (auto* band = st->diagChannelChains[ch]->getBand(b))
+                        band->syncParametersFrom(*first);
+            }
+        }
+        changed = true;
+    }
+
+    // Refresh linked dynamic detector params (threshold/range/attack/release/
+    // auto/freq/Q can all change via the lightweight sync path).
+    if (changed && ! st->diagChannelChains.isEmpty())
+    {
+        for (auto* det : st->diagLinkedDyn)
+        {
+            auto* band = st->diagChannelChains[0]->getBand(det->getBandIndex());
+            if (band != nullptr)
+                det->setParams(band->getIIRSubType(), band->getFrequency(), band->getQ(),
+                               band->getDynThresholdDB(), band->getDynRangeDB(),
+                               band->getDynAttackMs(), band->getDynReleaseMs(),
+                               band->getDynAuto(),
+                               band->getDynRatio(), band->getDynKneeDB(),
+                               band->isDynamicBroadband());
         }
     }
 }
@@ -395,12 +521,11 @@ void Mcfx_mimoeqAudioProcessor::processBlock(AudioSampleBuffer& buffer, MidiBuff
         // Stash old state for GUI thread to delete (can't allocate/free on audio thread)
         garbageState_.store(activeState_, std::memory_order_release);
         activeState_ = pending;
-        // Do NOT clear needsParamSync_ here: a parameter change landing
-        // between the rebuild's model snapshot and this swap is not in the
-        // rebuilt copies, and clearing the flag silently dropped it (host
-        // automation written right after prepareToPlay never sounded). A
-        // redundant sync after a rebuild is cheap; a lost one is not.
-        needsParamSync_.store(true, std::memory_order_relaxed);
+        // A parameter change landing between the rebuild's model snapshot and
+        // this swap is not in the rebuilt copies. Each state therefore starts
+        // with its hand-over flag set (see rebuildProcessingChains), so the
+        // sync below catches it: host automation written right after
+        // prepareToPlay must sound.
     }
 
     doParamSyncIfNeeded();
@@ -550,6 +675,10 @@ AudioProcessorEditor* Mcfx_mimoeqAudioProcessor::createEditor()
 
 void Mcfx_mimoeqAudioProcessor::getStateInformation(MemoryBlock& destData)
 {
+    // Host automation the model has not caught up with belongs in the state.
+    flushAutomationToModel();
+    const ScopedLock sl(modelLock_);
+
     auto* root = new DynamicObject();
     root->setProperty("sample_rate", currentSampleRate_);
 
@@ -612,6 +741,9 @@ void Mcfx_mimoeqAudioProcessor::setStateInformation(const void* data, int sizeIn
     if (!sos.isArray())
         return;
 
+    {
+    const ScopedLock sl(modelLock_);
+
     // Diagonal channel mask
     diagChannelMask_.clear();
     var diagCh = parsed["diag_channels"];
@@ -662,8 +794,20 @@ void Mcfx_mimoeqAudioProcessor::setStateInformation(const void* data, int sizeIn
         chain->prepare(currentSampleRate_, currentBlockSize_);
     }
 
+    // The loaded state wins over host automation that was still on its way
+    // to the old model.
+    for (int b = 0; b < kMaxAutomatedBands; ++b)
+    {
+        modelDirty_[(size_t) b].store(0, std::memory_order_release);
+        audioDirty_[(size_t) b].store(0, std::memory_order_release);
+    }
+    for (int i = 0; i < kMimoEqNumAutomatedParams; ++i)
+        modelGen_[(size_t) i] = autoGen_[(size_t) i].load(std::memory_order_acquire);
+
     // Build and publish new processing state (lock-free)
     rebuildProcessingChains();
+    }   // modelLock_ released: the APVTS must not be called with it held
+
     syncModelToAPVTS();
     // The EqBand objects were just replaced. Tell the editor synchronously when
     // possible, so no queued UI callback (e.g. an async ComboBox change) can
@@ -1004,53 +1148,98 @@ AudioProcessorValueTreeState::ParameterLayout Mcfx_mimoeqAudioProcessor::createP
     return layout;
 }
 
-void Mcfx_mimoeqAudioProcessor::parameterChanged(const String& parameterID, float newValue)
+// Set while this thread is pushing the model into the APVTS, so the
+// resulting parameterChanged() calls are not taken for host automation.
+static thread_local bool tlUpdatingFromModel = false;
+
+void Mcfx_mimoeqAudioProcessor::parameterChanged(const String& parameterID, float)
 {
-    if (updatingFromModel_)
+    // Called on whichever thread the host sets the parameter from, the audio
+    // thread included, with APVTS locks held: only atomics are touched here.
+    if (tlUpdatingFromModel)
         return;
 
     // Parse parameter ID: "B01_Freq" -> band index 0, param "Freq"
-    if (parameterID.length() < 4 || parameterID[0] != 'B')
+    if (parameterID.length() < 5 || parameterID[0] != 'B')
         return;
 
-    int bandIdx = parameterID.substring(1, 3).getIntValue() - 1;  // 0-based
-    String param = parameterID.substring(4);
-
-    if (bandIdx < 0 || bandIdx >= diagonalChain_.getNumBands())
+    const auto digit = [&parameterID](int pos) { return (int) parameterID[pos] - (int) '0'; };
+    const int bandIdx = digit(1) * 10 + digit(2) - 1;   // 0-based
+    if (bandIdx < 0 || bandIdx >= kMaxAutomatedBands)
         return;
 
-    auto* band = diagonalChain_.getBand(bandIdx);
-    if (band == nullptr)
-        return;
-
-    // Only apply freq/Q/gain to IIR bands (other types don't use these params)
-    if (param == "Freq")
+    int param = -1;
+    switch ((char) parameterID[4])
     {
-        if (band->getType() == EqBandType::IIR)
-            band->setFrequency(newValue);
-    }
-    else if (param == "Q")
-    {
-        if (band->getType() == EqBandType::IIR)
-            band->setQ(newValue);
-    }
-    else if (param == "Gain")
-    {
-        if (band->getType() == EqBandType::IIR || band->getType() == EqBandType::Gain)
-            band->setGainDB(newValue);
-    }
-    else if (param == "Enable")
-    {
-        band->setEnabled(newValue >= 0.5f);
+        case 'F': param = 0; break;
+        case 'Q': param = 1; break;
+        case 'G': param = 2; break;
+        case 'E': param = 3; break;
+        default:  return;
     }
 
-    requestParameterSync();
+    const uint8 bit = (uint8) (1 << param);
+    autoGen_[(size_t) (bandIdx * 4 + param)].fetch_add(1, std::memory_order_acq_rel);
+    audioDirty_[(size_t) bandIdx].fetch_or(bit, std::memory_order_release);
+    modelDirty_[(size_t) bandIdx].fetch_or(bit, std::memory_order_release);
+
+    // The model (what the editor shows and what gets saved) follows on the
+    // message thread; at once if that is where we are.
+    if (MessageManager::existsAndIsCurrentThread())
+        flushAutomationToModel();
+    else
+        triggerAsyncUpdate();
+}
+
+bool Mcfx_mimoeqAudioProcessor::applyPendingAutomationToModel()
+{
+    bool applied = false;
+    for (int b = 0; b < kMaxAutomatedBands; ++b)
+    {
+        if (modelDirty_[(size_t) b].load(std::memory_order_relaxed) == 0)
+            continue;
+        const uint8 bits = modelDirty_[(size_t) b].exchange(0, std::memory_order_acquire);
+        auto* band = diagonalChain_.getBand(b);
+
+        for (int p = 0; p < 4; ++p)
+        {
+            if ((bits & (1 << p)) == 0)
+                continue;
+            const size_t idx = (size_t) (b * 4 + p);
+            // Generation before value: if the parameter changes again in
+            // between, the generation recorded here is stale and the audio
+            // thread re-applies the newer value over the staged one.
+            const uint32 gen = autoGen_[idx].load(std::memory_order_acquire);
+            const float v = rawParams_[idx]->load(std::memory_order_relaxed);
+            if (band != nullptr)
+                applyAutomatedParam(*band, p, v);
+            modelGen_[idx] = gen;
+            applied = true;
+        }
+    }
+    return applied;
+}
+
+void Mcfx_mimoeqAudioProcessor::flushAutomationToModel()
+{
+    {
+        const ScopedLock sl(modelLock_);
+        if (! applyPendingAutomationToModel())
+            return;
+
+        // Latency accounting and the compensation delays are only worked out
+        // in a full rebuild (an FIR or lookahead band switched on or off).
+        if (computeLatencySignature() != latencySignatureAtRebuild_.load(std::memory_order_acquire))
+            rebuildProcessingChains();
+        else
+            syncStaging();
+    }
     sendChangeMessage();
 }
 
 void Mcfx_mimoeqAudioProcessor::syncModelToAPVTS()
 {
-    updatingFromModel_ = true;
+    tlUpdatingFromModel = true;
 
     int numBands = diagonalChain_.getNumBands();
     for (int i = 0; i < kMaxAutomatedBands; ++i)
@@ -1083,7 +1272,7 @@ void Mcfx_mimoeqAudioProcessor::syncModelToAPVTS()
         }
     }
 
-    updatingFromModel_ = false;
+    tlUpdatingFromModel = false;
 }
 
 AudioProcessor* JUCE_CALLTYPE createPluginFilter()

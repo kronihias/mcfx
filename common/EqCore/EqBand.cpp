@@ -682,6 +682,8 @@ void EqBand::syncParametersFrom(const EqBand& source)
         dynActive_      = source.dynActive_;
         dynThresholdDB_ = source.dynThresholdDB_;
         dynRangeDB_     = source.dynRangeDB_;
+        dynRatio_       = source.dynRatio_;
+        dynKneeDB_      = source.dynKneeDB_;
         dynAuto_        = source.dynAuto_;
         dynLinked_      = source.dynLinked_;
         dynLookaheadMs_ = source.dynLookaheadMs_;  // realized via rebuild (structural)

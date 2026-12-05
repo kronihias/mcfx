@@ -55,6 +55,10 @@ struct CompDelay
     }
 };
 
+/** Host-automatable parameters: 4 (Freq, Q, Gain, Enable) per diagonal band. */
+static constexpr int kMimoEqMaxAutomatedBands = 24;
+static constexpr int kMimoEqNumAutomatedParams = kMimoEqMaxAutomatedBands * 4;
+
 /** Holds the complete processing state used exclusively by the audio thread.
     Built on the GUI thread and published lock-free via atomic pointer swap. */
 struct ProcessingState
@@ -69,6 +73,23 @@ struct ProcessingState
     int globalLatency = 0;                             // G = reported plugin latency
     std::vector<CompDelay> outComp;                    // per output channel: align to G
     std::map<PathKey, CompDelay> pathComp;            // per path: align contributions before summing
+
+    // --- Parameter hand-over (model -> audio thread) ---
+    // The audio thread never reads the model: the model is edited on the
+    // message thread while audio runs, and copying a band's coefficient
+    // vectors from it mid-edit read freed memory. Instead the model's
+    // parameters are copied into these staging chains (same band structure
+    // as the processing copies) by a non-audio thread under stagingLock, and
+    // the audio thread copies them on with a try-lock; if the lock is busy it
+    // retries on the next block.
+    EqChain stagingDiag;
+    std::map<PathKey, EqChain*> stagingPaths;          // raw ptrs into ownedStagingPaths
+    OwnedArray<EqChain> ownedStagingPaths;
+    SpinLock stagingLock;
+    std::atomic<bool> stagingDirty { false };
+    // Which host-automation change each staged parameter already contains
+    // (see Mcfx_mimoeqAudioProcessor::autoGen_). Guarded by stagingLock.
+    std::array<uint32, (size_t) kMimoEqNumAutomatedParams> stagingGen {};
 };
 
 class Mcfx_mimoeqAudioProcessor : public AudioProcessor,
@@ -108,7 +129,7 @@ public:
     void getStateInformation(MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
-    // Per-path chain access (model — GUI thread only)
+    // Per-path chain access (model — message thread only)
     EqChain* getChainForPath(int inCh, int outCh);
     EqChain* getOrCreateChainForPath(int inCh, int outCh);
     const std::map<PathKey, EqChain*>& getAllPaths() const { return pathChains_; }
@@ -117,7 +138,7 @@ public:
 
     // --- VST3 Parameter Automation (diagonal chain) ---
     AudioProcessorValueTreeState apvts;
-    static constexpr int kMaxAutomatedBands = 24;
+    static constexpr int kMaxAutomatedBands = kMimoEqMaxAutomatedBands;
 
     /** Live dynamic gain offset (dB) for diagonal band `band`, for GUI metering.
         Written lock-free by the audio thread (from audio-thread-owned processing
@@ -131,7 +152,7 @@ public:
     /** Push current diagonal chain parameter values to APVTS (call after any model change). */
     void syncModelToAPVTS();
 
-    // Diagonal chain model (GUI thread edits, audio thread reads parameters for sync)
+    // Diagonal chain model (message thread only; the audio thread never reads it)
     EqChain& getDiagonalChain() { return diagonalChain_; }
 
     // Diagonal channel mask: empty = all channels, otherwise only listed channels (1-based)
@@ -196,7 +217,8 @@ public:
         If the change moves any chain's latency (a band with an FIR or lookahead
         switched on or off, a lookahead time changed), a full rebuild is queued
         as well, since latency accounting and compensation are only worked out
-        there. Safe from the audio thread (host automation of "Enable"). */
+        there. Not for the audio thread: host automation reaches the processing
+        copies through parameterChanged() instead. */
     void requestParameterSync();
 
     // --- Undo / Redo ---
@@ -212,9 +234,30 @@ private:
     // ---- APVTS ----
     AudioProcessorValueTreeState::ParameterLayout createParameters();
     void parameterChanged(const String& parameterID, float newValue) override;
-    bool updatingFromModel_ = false;  // feedback guard for syncModelToAPVTS
 
-    // ---- Model data (GUI thread writes, audio thread reads floats for sync) ----
+    // Host automation can arrive on any thread, the audio thread included, so
+    // parameterChanged() touches nothing but these atomics. The audio thread
+    // applies a changed parameter to its processing copies at the start of the
+    // next block; the model follows on the message thread.
+    std::array<std::atomic<float>*, (size_t) kMimoEqNumAutomatedParams> rawParams_ {};
+    std::array<std::atomic<uint32>, (size_t) kMimoEqNumAutomatedParams> autoGen_ {};  // bumped per change
+    std::array<std::atomic<uint8>, (size_t) kMaxAutomatedBands> audioDirty_ {};       // for the audio thread
+    std::array<std::atomic<uint8>, (size_t) kMaxAutomatedBands> modelDirty_ {};       // for the model
+    std::array<uint32, (size_t) kMimoEqNumAutomatedParams> modelGen_ {};              // under modelLock_
+    static void applyAutomatedParam(EqBand& band, int param, float value);
+    bool applyPendingAutomationToModel();   // modelLock_ held; true if anything changed
+    void flushAutomationToModel();          // not on the audio thread
+    void syncStaging();                     // modelLock_ held
+    std::atomic<bool> rebuildQueued_ { false };
+
+    // Serialises the processor's own model access between non-audio threads
+    // (hosts load and save state off the message thread). Never taken on the
+    // audio thread. Do not call into the APVTS while holding it: the APVTS
+    // calls parameterChanged() with its own locks held.
+    CriticalSection modelLock_;
+    ProcessingState* latestState_ = nullptr;   // newest built state; under modelLock_
+
+    // ---- Model data (non-audio threads only) ----
     EqChain diagonalChain_;
     std::set<int> diagChannelMask_;   // empty = all channels; otherwise 1-based channel set
     std::map<PathKey, EqChain*> pathChains_;
@@ -235,18 +278,16 @@ private:
     AudioSampleBuffer tempBuffer_;    // single-channel scratch buffer for MIMO paths
     std::vector<bool> mimoOutputMask_; // pre-allocated per-channel MIMO output mask
 
-    std::atomic<bool> needsParamSync_ { false };
     void doParamSyncIfNeeded();
 
     int lastReportedLatency_ = -1;   // gate setLatencySamples() to actual changes
 
     // Fingerprint of every chain's latency in the model, as of the last full
     // rebuild. requestParameterSync() compares against it to catch changes
-    // that the lightweight sync can't handle. No allocation, so it's fine on
-    // the audio thread.
+    // that the lightweight sync can't handle. Reads the model: modelLock_ held.
     uint32 computeLatencySignature() const;
     std::atomic<uint32> latencySignatureAtRebuild_ { 0 };
-    void handleAsyncUpdate() override { rebuildProcessingChains(); }
+    void handleAsyncUpdate() override;
 
     // Live dynamic-offset meters for the diagonal chain (audio→GUI, lock-free).
     std::array<std::atomic<float>, kMaxAutomatedBands> diagDynMeter_ {};
