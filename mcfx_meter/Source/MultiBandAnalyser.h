@@ -75,8 +75,13 @@ public:
     void setActive (bool shouldBeActive);
     bool isActive() const { return active_.load (std::memory_order_relaxed); }
 
-    /** Audio thread: append a block. Copy only — no transform here. */
+    /** Audio thread: append a block. Copy only — no transform here. Never
+        skipped for a compute() in progress (compute() does not lock the
+        ring), so no block goes missing from what is analysed. */
     void push (const AudioSampleBuffer& buffer, int numSamples);
+
+    /** Any thread: the audio is about to restart (prepareToPlay). */
+    void noteStreamRestart() { restart_.store (true, std::memory_order_relaxed); }
 
     /** GUI thread: analyse every frame that has arrived since the last call,
         every channel from the same frames.
@@ -155,9 +160,24 @@ private:
     // i & (size - 1), so frames are addressed by absolute position. It holds
     // a frame plus the catch-up allowance plus headroom for blocks written
     // while a pass is reading.
+    //
+    // One writer (audio thread), one reader (compute(), GUI thread), no lock
+    // between them: writeEnd_ is the end of the block being written, set
+    // before the copy, and compute() drops a frame whose samples were at
+    // risk of being overwritten while it read them. validFrom_ is where the
+    // current unbroken stretch of audio starts: it moves whenever the stream
+    // was interrupted (view switched away and back, host stopped), and no
+    // frame is analysed across it — the audio from before and after would
+    // meet in a splice that reads as a click. ringLock_ only keeps prepare()
+    // and push() apart.
     AudioSampleBuffer  ring_;
-    std::atomic<int64> written_ { 0 };
+    std::atomic<int64> written_   { 0 };
+    std::atomic<int64> writeEnd_  { 0 };
+    std::atomic<int64> validFrom_ { 0 };
+    std::atomic<bool>  restart_   { false };
     juce::SpinLock     ringLock_;
+    bool   interrupted_ = true;       // audio thread: the last block was not written
+    double lastPushMs_  = 0.0;        // audio thread
     int64 nextFrame_ = -1;            // grid index of the next frame, -1 = from now
 
     std::vector<float> magSq_;        // fftSize_/2 + 1 bin powers
