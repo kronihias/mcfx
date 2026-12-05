@@ -553,6 +553,19 @@ def test_auto_mode_stays_off_on_clean_link(tmp_path):
 
 
 @_retry_once
+def test_auto_mode_repairs_loss_without_adding_latency(tmp_path):
+    """Scattered loss on an otherwise even link, small host blocks: the
+    lost packets are resent in time at the plain buffer depth, so the
+    stream neither switches to robust mode nor grows its buffer."""
+    m = run_loopback("wifi", 20, tmp_path / "m.json", robust=2, loss_pct=0.5)
+    assert m["gap_frames"] > 0, "the proxy dropped nothing"
+    assert m["recovered_frames"] >= 0.95 * m["gap_frames"]
+    assert not m["robust_active"] and m["robust_on_at_sec"] < 0
+    assert m["effective_buf_ms"] == 25 and m["latency_ms"] <= 40
+    assert m["dropout_ms"] <= 20 and m["clicks"] <= 2
+
+
+@_retry_once
 def test_auto_mode_switches_on_for_wifi_like_link(tmp_path):
     """Same link as test_robust_beats_legacy_on_wifi_like_link: auto mode
     has to end up as good as robust mode forced on."""

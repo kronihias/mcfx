@@ -263,10 +263,10 @@ McfxReceiveAudioProcessorEditor::McfxReceiveAudioProcessorEditor (McfxReceiveAud
         "jit <X>ms    peak arrival jitter over the last ~30 s; Wi-Fi\n"
         "             mode switches on and sizes the buffer from it.\n"
         "wifi         Wi-Fi mode is on for this sender.\n"
-        "recov <N>    (Wi-Fi mode) gap frames filled in time by a\n"
-        "             resent or late packet. \"no-resend\" means the\n"
+        "recov <N>    gap frames filled in time by a resent or late\n"
+        "             packet. \"no-resend\" means the\n"
         "             sender is too old to answer resend requests.\n"
-        "lost <N>     (Wi-Fi mode) gap frames that still reached\n"
+        "lost <N>     gap frames that still reached\n"
         "             playout as silence.\n"
         "wait <N>     (Wi-Fi mode) frames of silence played while the\n"
         "             network delivered nothing.\n"
@@ -651,11 +651,11 @@ void McfxReceiveAudioProcessorEditor::timerCallback()
             if (p.robustActive)
             {
                 netText += "  wifi";
-                if (! p.senderRetxCapable) netText += "  no-resend";
-                if (p.recoveredFrames) netText += "  recov " + juce::String (p.recoveredFrames);
-                if (p.lostFrames)      netText += "  lost "  + juce::String (p.lostFrames);
                 if (p.starvedFrames)   netText += "  wait "  + juce::String (p.starvedFrames);
             }
+            if (! p.senderRetxCapable) netText += "  no-resend";
+            if (p.recoveredFrames) netText += "  recov " + juce::String (p.recoveredFrames);
+            if (p.lostFrames)      netText += "  lost "  + juce::String (p.lostFrames);
             if (p.gapFrames)      netText += "  gap "       + juce::String (p.gapFrames);
             if (p.underruns)      netText += "  underrun "  + juce::String (p.underruns);
             if (p.droppedReorder) netText += "  reorderDrop " + juce::String (p.droppedReorder);

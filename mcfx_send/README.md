@@ -63,8 +63,8 @@ LAN-first, defined in
 - INVITE / UNINVITE / INVITE_ACK: control packets for the handshake. The
   INVITE carries the inviter's listening UDP port and a SHA-256 hash of
   the inviter's password.
-- NACK: sent by a receiver. Lists up to 32 missing frame ranges (only
-  in Wi-Fi mode); with none it is a once-a-second keep-alive. See
+- NACK: sent by a receiver. Lists up to 32 missing frame ranges; with
+  none it is a once-a-second keep-alive. See
   [Retransmission](#retransmission).
 
 Header flags: `0x01` last packet of a period, `0x04` (DESC/DATA) this

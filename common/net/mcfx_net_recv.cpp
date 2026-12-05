@@ -57,8 +57,12 @@ constexpr int kRecvRejectKeepMs     = 30000;
 constexpr int    kRobustMinMs          = 60;
 constexpr int    kRobustMaxMs          = 300;
 constexpr int    kRobustRetxMarginMs   = 40;
-// Auto mode. A stream goes robust when its link shows it needs it: any lost
-// packet, arrival jitter of kAutoEngageJitterSec in two separate jitter
+// Auto mode. On the plain path a lost packet is already asked for again
+// (hole + NACK, as in robust mode) without touching the buffer: on a LAN the
+// resend is back within a millisecond or two and fits the normal buffer,
+// provided the host block is small enough to leave room ahead of playout.
+// A stream goes robust when its link shows it needs more than that: a lost
+// packet that reached playout unrepaired, arrival jitter of kAutoEngageJitterSec in two separate jitter
 // buckets (i.e. not a one-off), or a single delay spike of
 // kAutoEngageSpikeSec. A wired LAN stays well under 1-2 ms and loses
 // nothing, so it never trips. It goes back once none of that (nor a
@@ -1895,16 +1899,6 @@ void RecvStream::serviceRobust() noexcept
             }
         }
 
-        // The keep-alive goes out in Auto mode even while the stream is on
-        // the plain path: it keeps the sender recording its resend history,
-        // so the first loss after switching on can already be repaired.
-        if (! on)
-        {
-            if (p->senderRetxCapable && nowSec - p->lastNackSentSec >= kNackKeepAliveSec)
-                sendNack (*p, nullptr, 0);
-            continue;
-        }
-
         // ---- Holes: give up on the ones playout has reached, re-ask for
         //      the rest when their timer is due.
         const uint64_t deadline = p->readFramePos.load (std::memory_order_acquire)
@@ -1950,6 +1944,13 @@ void RecvStream::serviceRobust() noexcept
         // it, at most once a second so one loss burst counts once.
         if (expired)
         {
+            // Auto mode, plain path: the repair didn't make it in time, so
+            // this link needs the deeper buffer after all.
+            if (! on)
+            {
+                p->setRobust (true, floorMs, nowSec);
+                on = true;
+            }
             const double jnow = juce::Time::getMillisecondCounterHiRes() / 1000.0;
             bool sized = false;
 
@@ -1982,6 +1983,10 @@ void RecvStream::serviceRobust() noexcept
         if (nDue > 0
             || (p->senderRetxCapable && nowSec - p->lastNackSentSec >= kNackKeepAliveSec))
             sendNack (*p, due, nDue);
+
+        // (The keep-alive goes out on the plain path too: it keeps the
+        // sender recording its resend history.)
+        if (! on) continue;
 
         // ---- Buffer target from the measured arrival jitter, in 5 ms steps.
         int target = (int) std::ceil ((1.5 * jitterSec * 1000.0 + kRobustRetxMarginMs) / 5.0) * 5;
@@ -2166,9 +2171,9 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
 
     const auto robustModeNow = static_cast<RobustMode> (robustMode.load (std::memory_order_relaxed));
     bool robust = peer->robustOn.load (std::memory_order_relaxed);
-    // Holes recorded before robust mode was switched off are of no use
-    // once it comes back on.
-    if (! robust && ! peer->holes.empty())
+    // Holes are kept on the plain path too in Auto mode (see kAuto*); with
+    // robust mode forced off there is nothing to do with them.
+    if (robustModeNow == RobustMode::Off && ! peer->holes.empty())
         peer->holes.clear();
 
     if (hdr.ptype == PT_DESC)
@@ -2413,7 +2418,7 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
         // overtaken (or resent after a NACK). Legacy mode drops it. Robust
         // mode writes it into the ring if it fills a recorded hole that the
         // audio thread hasn't reached yet.
-        if (robust && ! peer->holes.empty())
+        if (! peer->holes.empty())
         {
             const auto curRead = peer->readFramePos.load (std::memory_order_acquire);
             if (startFrame >= curRead + static_cast<uint64_t> (peer->lateGuardFrames()))
@@ -2480,17 +2485,13 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
         // and asks the sender for it. The buffer only grows if the hole is
         // still open when playout reaches it (see serviceRobust).
         //
-        // Auto mode: a lost packet is all the evidence it takes. Switch
-        // this stream to robust mode here so this very gap is asked for.
-        if (! robust && robustModeNow == RobustMode::Auto
-            && gap <= static_cast<uint64_t> (peer->sampleRate))
-        {
-            peer->setRobust (true, jitterFloorMs.load (std::memory_order_relaxed), arrivalSec);
-            robust = true;
-        }
+        // Auto mode on the plain path does the same, at the plain buffer
+        // depth; only if the repair fails does the stream switch to robust
+        // mode (serviceRobust).
         if (robust) peer->lastImpairSec = arrivalSec;
+        const bool repair = robust || robustModeNow == RobustMode::Auto;
 
-        if (! robust)
+        if (! repair || (! robust && gap > static_cast<uint64_t> (peer->sampleRate)))
         {
             const double nowSec = juce::Time::getMillisecondCounterHiRes() / 1000.0;
             peer->bumpAutoExtra (jitterFloorMs.load (std::memory_order_relaxed), nowSec);

@@ -161,7 +161,7 @@ above and stays there for as long as its link is clean, so a wired
 network keeps the latency of the jitter floor. The receiver switches a
 stream to Wi-Fi mode when it sees
 
-- a lost packet (a gap in the frame count of up to a second), or
+- a lost packet that could not be repaired in time (see below), or
 - arrival jitter of 10 ms or more in two separate 2-second windows of
   the last ~30 s, or a single delay spike of 30 ms or more,
 
@@ -169,10 +169,18 @@ and back once none of that has happened for two minutes. Neither switch
 interrupts the audio: only the buffer target moves and the depth follows
 gradually (~10 s time constant up, ~30 s down). The one exception is a
 stream that is still muted right after connecting, which simply buffers
-again at the new depth. While a stream is on the plain path the receiver
-still measures jitter and sends the once-a-second keep-alive, so the
-sender's resend history is already running when the first packet goes
-missing.
+again at the new depth.
+
+Lost packets are asked for again on the plain path too, at the plain
+buffer depth: the receiver keeps the once-a-second keep-alive going so
+the sender's resend history is running, records the gap as a hole and
+sends the `NACK` exactly as described below. On a wired LAN the resend is
+back within a millisecond or two, so a stray lost packet is repaired
+without any added latency. This needs room ahead of the playout position
+(about 2.5 receiver blocks): with a 25 ms floor it works up to roughly
+256-sample blocks at 48 kHz. Where it doesn't fit, or the resend is lost
+as well, the gap plays as silence once and the stream switches to Wi-Fi
+mode, whose deeper buffer makes the next repair succeed.
 
 In Wi-Fi mode four things change, all on the receiver; the sender only
 answers requests.
