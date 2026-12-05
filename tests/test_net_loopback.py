@@ -552,6 +552,28 @@ def test_auto_mode_stays_off_on_clean_link(tmp_path):
     assert m["latency_ms"] <= 40
 
 
+@pytest.mark.parametrize("recv_period", [256, 1024, 2048])
+@_retry_once
+def test_long_host_block_locks_without_glitching(recv_period, tmp_path):
+    """A host block longer than the jitter buffer (1024+ samples against
+    25 ms): the buffer target has to make room for the block. It used not
+    to, and the stream cycled through underruns, anti-windup resets and
+    ring overruns - for seconds at 1024, without end at 2048. The start-up
+    mute also counted blocks rather than time, so even 256 samples stayed
+    silent for almost 5 s."""
+    m = run_loopback("passthrough", 12, tmp_path / "m.json", recv_period=recv_period)
+    assert m["measured_fundamental_hz"] == pytest.approx(1000.0, abs=2.0)
+    assert 0 <= m["first_audio_sec"] <= 3.5, \
+        f"first audio after {m['first_audio_sec']} s"
+    # The run's last pull, after the sender has stopped, may underrun.
+    assert all(t["underruns"] == 0 for t in m["trace"]), \
+        f"underruns while streaming: {[t['underruns'] for t in m['trace']]}"
+    assert m["fast_mode_entries"] == 0 and m["stream_restarts"] == 0
+    # Never more in the ring than the block plus the buffer and some slack.
+    assert m["peak_fill_frames"] <= recv_period + 2400, m["peak_fill_frames"]
+    assert not m["robust_active"]
+
+
 @_retry_once
 def test_auto_mode_repairs_loss_without_adding_latency(tmp_path):
     """Scattered loss on an otherwise even link, small host blocks: the

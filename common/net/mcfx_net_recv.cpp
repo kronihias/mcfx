@@ -359,7 +359,22 @@ struct RecvStream::PeerStream
         const int base  = juce::jmax (floorMs, robustTargetMs.load (std::memory_order_relaxed));
         const int eff   = juce::jlimit (0, 500, base + extra);
         effectiveBufMs.store (eff, std::memory_order_relaxed);
-        const int frames = (eff * sampleRate) / 1000;
+        int frames = (eff * sampleRate) / 1000;
+
+        // The host takes a whole block out of the ring at once, so the ring
+        // has to hold that block on top of whatever is meant to absorb
+        // network jitter. With a block longer than the buffer (1024 samples
+        // against 25 ms) the target used to be unreachable: every pull ran
+        // the ring dry or sent the rate loop into anti-windup, and the
+        // stream cycled through re-primes - for seconds at 1024, forever at
+        // 2048. Keep at least half the buffer behind the block. Blocks
+        // shorter than half the buffer leave the target where it was.
+        if (outputBlockSize > 0 && outputSampleRate > 0)
+        {
+            const int blockFrames = (int) (((int64_t) outputBlockSize * sampleRate
+                                            + outputSampleRate - 1) / outputSampleRate);
+            frames = juce::jmax (frames, blockFrames + frames / 2);
+        }
         prefillFrames.store (juce::jmax (period, frames),
                              std::memory_order_release);
     }
@@ -483,6 +498,7 @@ struct RecvStream::PeerStream
     //      (~10 s) even if z2 never settles to threshold.
     bool   rcMuteActive          = false;
     int    rcMuteStableConsec    = 0;     // consecutive stable blocks
+    int    rcMuteStableNeeded    = 100;   // ... needed to unmute: ~133 ms of blocks
     int    rcMuteMinBlocksLeft   = 0;     // count down min-mute time first
     int    rcMuteBlocksRemaining = 0;     // safety-cap countdown
 
@@ -855,6 +871,7 @@ void RecvStream::prepareToPlay (double sampleRate, int blockSize, int outputChan
     pullFastRunCount  = 0;
     pullSlowRunCount  = 0;
     pullInFastMode    = false;
+    cbSmoothInited    = false;
     pullFastSilenceLogged = 0;
 
     if (! socketBound)
@@ -2060,6 +2077,8 @@ RecvStream::PeerStream* RecvStream::findOrCreatePeer (uint32_t uid,
     // yet (the audio thread is already running on outputBlockSize).
     entry->sampleRate    = outputSampleRate;
     entry->period        = juce::jmax (64, outputBlockSize);
+    entry->outputSampleRate = outputSampleRate;   // recomputeBuffer needs both
+    entry->outputBlockSize  = outputBlockSize;
     entry->holes.reserve (kMaxHoles);
     if (robustMode.load (std::memory_order_relaxed) == static_cast<int> (RobustMode::On))
     {
@@ -2720,7 +2739,30 @@ void RecvStream::pullAndMix (float* const* out,
         // Output silence (caller already cleared the buffer per pullAndMix
         // contract). Leave rate loop / DLL state untouched so we resume
         // cleanly when fast mode ends.
+        cbSmoothInited = false;
         return;
+    }
+
+    // Jitter-free start time of this block (see cbSmoothSec).
+    {
+        const double rawNow = std::chrono::duration<double> (
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double predicted = cbSmoothSec + cbPrevBlockSec;
+        if (! cbSmoothInited
+            || std::abs (rawNow - predicted) > juce::jmax (0.05, 2.0 * cbPrevBlockSec))
+        {
+            // First block, or the callback really moved (a stall, a
+            // dropped buffer run): start over from the clock.
+            cbSmoothSec    = rawNow;
+            cbSmoothInited = true;
+        }
+        else
+        {
+            const double k = 1.0 - std::exp (-cbPrevBlockSec / 0.5);
+            cbSmoothSec = predicted + k * (rawNow - predicted);
+        }
+        cbPrevBlockSec = (outputSampleRate > 0)
+            ? (double) blockSize / (double) outputSampleRate : 0.0;
     }
 
     // Stale peers are evicted off the audio thread, in netHousekeeping().
@@ -2786,11 +2828,32 @@ void RecvStream::pullAndMix (float* const* out,
         // would cyclically trip the loop reset → brief silence → re-prime
         // → loop converges again → repeat. Audible as periodic glitches
         // every ~few seconds.
-        const uint64_t curRead0  = p->readFramePos.load  (std::memory_order_acquire);
+        uint64_t       curRead0  = p->readFramePos.load  (std::memory_order_acquire);
         const uint64_t curWrite0 = p->writeFramePos.load (std::memory_order_acquire);
-        const int      fillNow   = (curWrite0 > curRead0)
+        int            fillNow   = (curWrite0 > curRead0)
                                      ? (int) (curWrite0 - curRead0) : 0;
         const int      prefill   = p->prefillFrames.load (std::memory_order_acquire);
+
+        // First block after (re)priming: start exactly on the target fill.
+        // NetThread primes the moment the fill crosses the target, but this
+        // thread only looks once per block, and by then up to a block more
+        // has arrived. With a long block (2048 samples) that surplus was
+        // more than the rate loop can work off at its +-5 % limit before
+        // the integrator trips anti-windup; an anti-windup block consumes
+        // nothing, so the surplus grew by another block each time until the
+        // ring overran. The output is muted at this point anyway (see
+        // below), so dropping the surplus is inaudible.
+        if (! p->rcInited)
+        {
+            const int startFill = prefill + p->period / 2;
+            if (fillNow > startFill)
+            {
+                const auto drop = (uint64_t) (fillNow - startFill);
+                p->readFramePos.fetch_add (drop, std::memory_order_release);
+                curRead0 += drop;
+                fillNow   = startFill;
+            }
+        }
 
         // Smoothed prefill — exponentially low-passes the discrete
         // prefillFrames so autoExtra bumps/decays don't jolt the rate
@@ -2857,11 +2920,16 @@ void RecvStream::pullAndMix (float* const* out,
                 const int blocksPerSec = outputSampleRate / outputBlockSize;
                 p->rcMuteMinBlocksLeft   = blocksPerSec / 2;     // 0.5 s
                 p->rcMuteBlocksRemaining = blocksPerSec * 10;    // 10 s safety
+                // A stretch of time, not a number of blocks: 100 blocks
+                // are 133 ms at 64 samples but 4.3 s at 2048.
+                p->rcMuteStableNeeded = juce::jmax (3, (int) std::ceil (
+                    0.1333 * (double) outputSampleRate / (double) outputBlockSize));
             }
             else
             {
                 p->rcMuteMinBlocksLeft   = 375;
                 p->rcMuteBlocksRemaining = 7500;
+                p->rcMuteStableNeeded    = 100;
             }
             // Mark prime time. Underruns / anti-windup within the
             // first second post-prime are treated as transient
@@ -2948,8 +3016,7 @@ void RecvStream::pullAndMix (float* const* out,
         const double d2 = p->dllAT1 - p->dllAT0;
         if (p->dllAudioPrimed && d2 > 1e-12)
         {
-            const double tNow = std::chrono::duration<double> (
-                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const double tNow = cbSmoothSec;
             const double d1   = tNow      - p->dllAT0;
             const double kSpan = (double) (int64_t) (p->dllAK1 - p->dllAK0);
             const double predictedWriteNow =
@@ -3199,7 +3266,7 @@ void RecvStream::pullAndMix (float* const* out,
             }
             else if (std::abs (p->rcRcorr - 1.0) < 1e-3)
             {
-                if (++p->rcMuteStableConsec >= 100)
+                if (++p->rcMuteStableConsec >= p->rcMuteStableNeeded)
                     p->rcMuteActive = false;
             }
             else

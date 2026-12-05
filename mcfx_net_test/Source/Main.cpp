@@ -1187,6 +1187,24 @@ void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
     root->setProperty ("robust_off_at_sec",    d.robustOffAtSec);
     root->setProperty ("measured_buf_ms",      d.finalMeasuredBufMs);
     root->setProperty ("dropout_ms",           dropoutMs);
+    // When the receiver's output first carried the test tone: the end of the
+    // start-up mute. -1 if it never did within the captured part of the run.
+    {
+        double firstAudioSec = -1.0;
+        if (! d.capture.empty() && d.opts.recvSampleRate > 0)
+        {
+            const int sr  = (int) d.opts.recvSampleRate;
+            const int win = juce::jmax (1, sr / 200);
+            const float* x = d.capture[0].data();
+            for (int i = 0; i + win <= d.captureFramesNow; i += win)
+            {
+                double acc = 0.0;
+                for (int k = 0; k < win; ++k) acc += (double) x[i + k] * (double) x[i + k];
+                if (std::sqrt (acc / win) > 0.1) { firstAudioSec = (double) i / sr; break; }
+            }
+        }
+        root->setProperty ("first_audio_sec", firstAudioSec);
+    }
     root->setProperty ("clicks",               clicks);
     root->setProperty ("recovered_frames",     (juce::int64) d.finalRecovered);
     root->setProperty ("lost_frames",          (juce::int64) d.finalLost);
