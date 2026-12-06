@@ -57,6 +57,16 @@
   realtime — the SendThread inside SendStream uses the wall clock for
   outbound rate limiting, so synthetic time would defeat the purpose.
 
+  Two-machine mode (real network instead of loopback):
+    --role recv --port N           bind the receiver to UDP port N and run
+                                   only the receiver half (metrics, capture,
+                                   damage analysis)
+    --role send --peer HOST --port N
+                                   run only the sender half, pushing to the
+                                   receiver at HOST:N
+  Start the receiver first and give the sender a few seconds more duration
+  than the receiver, so the receiver's whole run carries audio.
+
   Metrics output (--metrics-out path):
     JSON with summary fields the pytest harness asserts on. Sampled
     once per second during the run, plus a final summary block.
@@ -151,8 +161,16 @@ struct Options
         return lossPct > 0.0 || netJitterMs > 0.0 || reorderPct > 0.0
             || (netStallEvery > 0.0 && netStallMs > 0.0);
     }
+    juce::String role          = "both";  // both | send | recv
+    juce::String peerHost      = {};
+    int          port          = 0;
+    bool doSend() const { return role != "recv"; }
+    bool doRecv() const { return role != "send"; }
+    bool remote() const { return role != "both"; }
+    bool rtClocks = false;   // --rt: realtime clock threads (implied by --role send/recv)
     juce::String metricsOut    = {};
     bool         verbose       = false;
+    double       fastTraceFrom = -1.0, fastTraceTo = -1.0;   // print state every 50 ms in this window
 
     double effectiveSenderPace() const
     {
@@ -204,8 +222,13 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--impair-until-s")  { if (! need (++i)) return false; o.impairUntilSec = std::atof (argv[i]); }
         else if (a == "--auto-release-s")  { if (! need (++i)) return false; o.autoReleaseSec = std::atof (argv[i]); }
         else if (a == "--jitter-floor-ms") { if (! need (++i)) return false; o.jitterFloorMs = std::atoi (argv[i]); }
+        else if (a == "--rt")              { o.rtClocks = true; }
+        else if (a == "--role")            { if (! need (++i)) return false; o.role = argv[i]; }
+        else if (a == "--peer")            { if (! need (++i)) return false; o.peerHost = argv[i]; }
+        else if (a == "--port")            { if (! need (++i)) return false; o.port = std::atoi (argv[i]); }
         else if (a == "--metrics-out")     { if (! need (++i)) return false; o.metricsOut = argv[i]; }
         else if (a == "-v" || a == "--verbose") { o.verbose = true; }
+        else if (a == "--fast-trace")      { if (! need (i + 2)) return false; o.fastTraceFrom = std::atof (argv[++i]); o.fastTraceTo = std::atof (argv[++i]); }
         else if (a == "-h" || a == "--help")
         {
             std::cout << "mcfx_net_loopback_test — see Main.cpp header for scenarios\n";
@@ -431,6 +454,9 @@ struct Driver
         uint64_t underruns;
         uint64_t recvPackets;
         uint64_t sentPackets;
+        int      latencyMs, bufMs, jitterMs;
+        uint64_t lostFrames, starvedFrames;
+        bool     robustActive;
     };
     std::vector<PerSecond> trace;
 
@@ -463,12 +489,65 @@ struct Driver
 
     std::atomic<bool> stopFlag { false };
 
+    // Sender-side stall diagnostics (role send): how late the paced clock
+    // thread woke up, and the longest stretch with no packet leaving
+    // SendThread. Max since the last per-second report, and overall.
+    std::atomic<double> clockLateMaxMs { 0.0 }, sendGapMaxMs { 0.0 };
+    double clockLateMaxAllMs = 0.0, sendGapMaxAllMs = 0.0;
+    static void atomicMax (std::atomic<double>& a, double v)
+    {
+        double cur = a.load();
+        while (v > cur && ! a.compare_exchange_weak (cur, v)) {}
+    }
+    void sendGapMonitor()
+    {
+        uint64_t last = send.getSentPackets();
+        auto lastT = std::chrono::steady_clock::now();
+        while (! stopFlag.load (std::memory_order_acquire))
+        {
+            std::this_thread::sleep_for (std::chrono::microseconds (500));
+            const auto n = send.getSentPackets();
+            const auto now = std::chrono::steady_clock::now();
+            if (n != last)
+            {
+                if (last != 0)
+                    atomicMax (sendGapMaxMs, std::chrono::duration<double, std::milli> (now - lastT).count());
+                last = n; lastT = now;
+            }
+        }
+    }
+
     Driver (const Options& o) : opts (o) {}
 
     bool setup()
     {
-        const int recvPort = recv.bind (0);   // ephemeral
+        if (opts.role == "send")
+        {
+            if (opts.peerHost.isEmpty() || opts.port <= 0)
+            { errorMsg = "--role send needs --peer and --port"; return false; }
+            send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
+                                opts.channels, SF_FLOAT32);
+            if (! send.addTarget (opts.peerHost, opts.port))
+            { errorMsg = "addTarget failed"; return false; }
+            return true;
+        }
+
+        const int recvPort = recv.bind (opts.port);   // 0 = ephemeral
         if (recvPort <= 0) { errorMsg = "RecvStream bind failed"; return false; }
+        if (opts.role == "recv")
+        {
+            recv.prepareToPlay (opts.recvSampleRate, opts.recvPeriod, opts.channels);
+            if (opts.jitterFloorMs >= 0) recv.setJitterFloorMs (opts.jitterFloorMs);
+            recv.setRobustMode (opts.robust == 2 ? RecvStream::RobustMode::Auto
+                              : opts.robust != 0 ? RecvStream::RobustMode::On
+                                                 : RecvStream::RobustMode::Off);
+            if (opts.autoReleaseSec >= 0.0) recv.setAutoReleaseSeconds (opts.autoReleaseSec);
+            std::cerr << "receiver listening on UDP " << recvPort << "\n";
+            captureMaxFrames = (int) (opts.recvSampleRate
+                                      * juce::jmin (opts.durationSec, opts.captureSeconds));
+            capture.assign ((size_t) opts.channels, std::vector<float> ((size_t) captureMaxFrames, 0.0f));
+            return true;
+        }
         recv.prepareToPlay (opts.recvSampleRate, opts.recvPeriod, opts.channels);
 
         send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
@@ -508,8 +587,8 @@ struct Driver
 
     void teardown()
     {
-        send.releaseResources();
-        recv.releaseResources();
+        if (opts.doSend()) send.releaseResources();
+        if (opts.doRecv()) recv.releaseResources();
         if (proxy) proxy->stop();
     }
 
@@ -565,6 +644,12 @@ struct Driver
         for (int c = 0; c < opts.channels; ++c)
             chanPtrs[(size_t) c] = chanBuf[(size_t) c].data();
 
+        // Two-machine runs stand in for a real host, whose audio thread runs
+        // with realtime scheduling; a plain thread gets descheduled for tens
+        // of ms on macOS and reads as a network stall.
+        if (opts.remote() || opts.rtClocks)
+            setCurrentThreadRealtime (1000.0 * opts.senderPeriod / opts.senderSampleRate, 0.3, 1.0);
+
         const auto start = std::chrono::steady_clock::now();
         auto next = start;
         // Pace at the *actual* sender rate, not the *reported* one.
@@ -591,6 +676,8 @@ struct Driver
         while (! stopFlag.load (std::memory_order_acquire))
         {
             std::this_thread::sleep_until (next);
+            atomicMax (clockLateMaxMs, std::chrono::duration<double, std::milli> (
+                                           std::chrono::steady_clock::now() - next).count());
 
             const double elapsedSec = std::chrono::duration<double>
                 (std::chrono::steady_clock::now() - start).count();
@@ -655,6 +742,9 @@ struct Driver
         for (int c = 0; c < opts.channels; ++c)
             chanPtrs[(size_t) c] = chanBuf[(size_t) c].data();
 
+        if (opts.remote() || opts.rtClocks)
+            setCurrentThreadRealtime (1000.0 * opts.recvPeriod / opts.recvSampleRate, 0.3, 1.0);
+
         const auto start = std::chrono::steady_clock::now();
         auto next = start;
         // Pace at the *actual* receiver rate. With --recv-pace-sr ==
@@ -700,8 +790,11 @@ struct Driver
     {
         const auto start = std::chrono::steady_clock::now();
 
-        std::thread senderT (&Driver::senderClock,   this);
-        std::thread recvT   (&Driver::receiverClock, this);
+        std::thread senderT, recvT;
+        if (opts.doSend()) senderT = std::thread (&Driver::senderClock,   this);
+        if (opts.doRecv()) recvT   = std::thread (&Driver::receiverClock, this);
+        std::thread gapT;
+        if (opts.role == "send") gapT = std::thread (&Driver::sendGapMonitor, this);
 
         // Ramp evaluation kicks in after the first 5 s — let priming
         // and convergence settle before declaring fill-stability.
@@ -718,6 +811,18 @@ struct Driver
             if (t >= opts.durationSec)
                 break;
 
+            if (t >= opts.fastTraceFrom && t <= opts.fastTraceTo && opts.doRecv())
+            {
+                const auto peers = recv.snapshotPeers();
+                if (! peers.empty())
+                {
+                    const auto& p = peers.front();
+                    std::fprintf (stderr, "ft t=%.3f fill=%5d rc=%+7.0fppm z3=%+.5f primed=%d buf=%3d meas=%3d lat=%3d robust=%d under=%llu starved=%llu jit=%d\n",
+                                  t, p.fillFrames, (p.rcorr - 1.0) * 1e6, p.rcZ3, (int) p.primed, p.effectiveBufMs,
+                                  p.measuredBufMs, p.totalLatencyMs, (int) p.robustActive,
+                                  (unsigned long long) p.underruns, (unsigned long long) p.starvedFrames, p.jitterMs);
+                }
+            }
             if (t >= nextSampleAt)
             {
                 const auto peers = recv.snapshotPeers();
@@ -731,7 +836,13 @@ struct Driver
                     rec.rcZ3        = p.rcZ3;
                     rec.underruns   = p.underruns;
                     rec.recvPackets = p.recvPackets;
-                    rec.sentPackets = send.getSentPackets();
+                    rec.sentPackets = opts.doSend() ? send.getSentPackets() : 0;
+                    rec.latencyMs   = p.totalLatencyMs;
+                    rec.bufMs       = p.effectiveBufMs;
+                    rec.jitterMs    = p.jitterMs;
+                    rec.lostFrames  = p.lostFrames;
+                    rec.starvedFrames = p.starvedFrames;
+                    rec.robustActive  = p.robustActive;
                     trace.push_back (rec);
 
                     if (p.primed) peerEverPrimed = true;
@@ -761,8 +872,32 @@ struct Driver
                               << " z3=" << p.rcZ3
                               << " under=" << p.underruns
                               << " primed=" << p.primed
+                              << " latMs=" << p.totalLatencyMs
+                              << " jitMs=" << p.jitterMs
+                              << " bufMs=" << p.effectiveBufMs
+                              << " robust=" << p.robustActive
+                              << " lost=" << p.lostFrames
+                              << " recov=" << p.recoveredFrames
+                              << " starved=" << p.starvedFrames
+                              << " nacks=" << p.nacksSent
                               << "\n";
                 }
+                if (opts.role == "send")
+                {
+                    const double late = clockLateMaxMs.exchange (0.0), gap = sendGapMaxMs.exchange (0.0);
+                    clockLateMaxAllMs = juce::jmax (clockLateMaxAllMs, late);
+                    sendGapMaxAllMs   = juce::jmax (sendGapMaxAllMs, gap);
+                    if (opts.verbose)
+                        std::cerr << "t=" << t << " clockLateMaxMs=" << late << " sendGapMaxMs=" << gap << "\n";
+                }
+                if (opts.verbose && opts.role == "send")
+                    std::cerr << "t=" << t
+                              << " sent=" << send.getSentPackets()
+                              << " targets=" << send.getActiveTargetCount()
+                              << " nacksRx=" << send.getNacksReceived()
+                              << " retx=" << send.getRetransmittedPackets()
+                              << " overruns=" << send.getOverruns()
+                              << "\n";
                 nextSampleAt = t + 1.0;
             }
             ++blocksSinceStart;
@@ -770,8 +905,9 @@ struct Driver
         }
 
         stopFlag.store (true, std::memory_order_release);
-        senderT.join();
-        recvT.join();
+        if (senderT.joinable()) senderT.join();
+        if (recvT.joinable())   recvT.join();
+        if (gapT.joinable())    gapT.join();
 
         // Final snapshot.
         const auto peers = recv.snapshotPeers();
@@ -856,8 +992,11 @@ struct Driver
 
         std::vector<float> buf ((size_t) (2 * N), 0.0f);   // real-imag interleaved scratch
         const float* src = capture[(size_t) channel].data() + offsetSamples;
+        // Hann window: with a rectangular one the parabolic fit below is off
+        // by a fraction of a bin that depends on where the tone falls
+        // between bins (~0.6 cent at 1 kHz with N = 32768).
         for (int n = 0; n < N; ++n)
-            buf[(size_t) n] = src[n];
+            buf[(size_t) n] = src[n] * (float) (0.5 - 0.5 * std::cos (2.0 * M_PI * n / N));
 
         juce::dsp::FFT fft (log2N);
         // Frequency-only forward transform: writes magnitudes into buf[0..N/2-1].
@@ -877,14 +1016,11 @@ struct Driver
         if (peakBin <= 0 || peakBin >= N / 2 - 1)
             return (double) peakBin * sr / (double) N;
 
-        // Parabolic interpolation on the log magnitudes (more accurate
-        // than linear-magnitude fit for sinusoidal peaks under a flat-top
-        // window's mainlobe). For a clean sine in a rectangular window,
-        // linear-magnitude works fine too; we use linear here for
-        // simplicity and add a tiny epsilon to avoid div-by-zero.
-        const double y0 = buf[(size_t) (peakBin - 1)];
-        const double y1 = buf[(size_t) peakBin];
-        const double y2 = buf[(size_t) (peakBin + 1)];
+        // Parabolic interpolation on log magnitudes: a Hann main lobe is close to a parabola
+        // in dB, so the vertex lands within ~1 % of a bin.
+        const double y0 = std::log (buf[(size_t) (peakBin - 1)] + 1e-30);
+        const double y1 = std::log (buf[(size_t) peakBin] + 1e-30);
+        const double y2 = std::log (buf[(size_t) (peakBin + 1)] + 1e-30);
         const double denom = y0 - 2.0 * y1 + y2;
         const double delta = (std::abs (denom) > 1e-30)
                                 ? 0.5 * (y0 - y2) / denom : 0.0;
@@ -1142,6 +1278,7 @@ void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
 
     juce::DynamicObject::Ptr root = new juce::DynamicObject();
     root->setProperty ("scenario",          d.opts.scenario);
+    root->setProperty ("role",              d.opts.role);
     root->setProperty ("duration_sec",      d.opts.durationSec);
     root->setProperty ("sender_sample_rate", d.opts.senderSampleRate);
     root->setProperty ("recv_sample_rate",   d.opts.recvSampleRate);
@@ -1238,6 +1375,12 @@ void writeMetricsJson (const Driver& d, double measuredFreqCh0Hz,
         e->setProperty ("underruns",    (juce::int64) t.underruns);
         e->setProperty ("recvPackets",  (juce::int64) t.recvPackets);
         e->setProperty ("sentPackets",  (juce::int64) t.sentPackets);
+        e->setProperty ("latencyMs",    t.latencyMs);
+        e->setProperty ("bufMs",        t.bufMs);
+        e->setProperty ("jitterMs",     t.jitterMs);
+        e->setProperty ("lost",         (juce::int64) t.lostFrames);
+        e->setProperty ("starved",      (juce::int64) t.starvedFrames);
+        e->setProperty ("robust",       t.robustActive);
         trace.add (juce::var (e.get()));
     }
     root->setProperty ("trace", trace);
@@ -1322,7 +1465,7 @@ int main (int argc, char** argv)
     }
     scenario->config (opts);
     // Damage is measured over the whole run, so all of it has to be captured.
-    if (opts.impaired() && opts.captureSeconds < opts.durationSec)
+    if ((opts.impaired() || opts.remote()) && opts.captureSeconds < opts.durationSec)
         opts.captureSeconds = opts.durationSec;
 
     std::cerr << "mcfx_net_loopback_test scenario=" << opts.scenario.toStdString()
@@ -1358,6 +1501,8 @@ int main (int argc, char** argv)
     std::vector<double> fundHzWindows;
     if (opts.scenario == "pitch_stability")
         fundHzWindows = d.measurePreciseHzWindowed (0, 131072, 8, 5.0);
+    else if (opts.role == "recv" || opts.impaired())   // ~0.7 s windows across the run: pitch wobble
+        fundHzWindows = d.measurePreciseHzWindowed (0, 32768, 400, 6.0);
 
     // Tail check: last 3 s RMS and a ~2.7 s FFT ending at the last frame.
     double tailRmsCh0 = -1.0, tailHzCh0 = -1.0;
@@ -1372,7 +1517,7 @@ int main (int argc, char** argv)
     // Audible damage, skipping the first 6 s (priming, lock-in mute, and the
     // robust-mode buffer target settling on the measured jitter).
     double dropoutMs = -1.0; int clicks = -1;
-    if (opts.impaired())
+    if (opts.impaired() || opts.role == "recv")
         d.measureDamage (0, 6.0, dropoutMs, clicks);
 
     d.teardown();
@@ -1390,7 +1535,10 @@ int main (int argc, char** argv)
               << " tailRms=" << tailRmsCh0
               << " tailHz=" << tailHzCh0
               << "\n";
-    if (opts.impaired() || opts.robust)
+    if (opts.role == "send")
+        std::cerr << "SENDER clockLateMaxMs=" << d.clockLateMaxAllMs
+                  << " sendGapMaxMs=" << d.sendGapMaxAllMs << "\n";
+    if (opts.impaired() || opts.robust || opts.remote())
         std::cerr << "NET robust=" << opts.robust
                   << " active=" << (d.finalRobustActive ? 1 : 0)
                   << " onAt=" << d.robustOnAtSec

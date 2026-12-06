@@ -84,6 +84,11 @@ constexpr size_t kMaxHoles             = 64;
 // below the ring length so the playout position never laps the ring.
 constexpr int    kStarveBehindMs       = 60;
 constexpr int    kStarveMaxMs          = 400;
+// Fastest the rate loop's buffer target may move while audio is playing, as
+// a fraction of the sample rate: the pitch a buffer change costs. 500 ppm is
+// under a cent. Changes bigger than that can afford happen while the output
+// is silent anyway: on a re-prime, or on a starved block in robust mode.
+constexpr double kTargetSlewMax        = 500.0e-6;
 // Jitter estimator: kJitterBuckets buckets of kJitterBucketSec each.
 constexpr int    kJitterBuckets        = 16;
 constexpr double kJitterBucketSec      = 2.0;
@@ -476,6 +481,8 @@ struct RecvStream::PeerStream
     int    rcBlocksSinceLock     = 0;
     int    rcBlocksToFastPhase   = 0;   // ~4 s of host blocks; computed at create
     bool   rcInited = false;            // false → use first-block jump-correct
+    bool   rcSoftReprime = false;       // next init keeps rcHeldZ3, no mute (armReprime)
+    double rcHeldZ3      = 0.0;
     double rcNominalRatio = 1.0;        // outputSR / senderSR
     // Output-mute state — silences this peer's output until the rate
     // loop has stabilised. The lock-in transient (loop running at fast
@@ -539,6 +546,22 @@ struct RecvStream::PeerStream
         rcRcorr = 1.0;
         rcBlocksSinceLock = 0;
         rcInited = false;
+        rcSoftReprime = false;
+    }
+
+    // The stream stopped playing (underrun, starvation, a buffer change)
+    // while the loop was running: make the next prime start the loop
+    // afresh on whatever depth it primes at. Without this the loop carried
+    // on from where it was - its target still the old depth, no mute, the
+    // late burst left in the ring - and pitched the whole difference in over
+    // the next ten seconds or more. A loop that had locked keeps what it
+    // learnt about the clocks (z3) and plays on at once: the dropout that
+    // caused the re-prime is the only thing audible. Audio thread only.
+    void armReprime() noexcept
+    {
+        rcSoftReprime = ! rcMuteActive && rcBlocksSinceLock >= rcBlocksToFastPhase;
+        rcHeldZ3      = rcZ3;
+        rcInited      = false;
     }
 
     // ---- Arrival-time DLL ------------------------------------------------
@@ -650,7 +673,8 @@ struct RecvStream::PeerStream
     // the start of the *next* period (i.e. data.count + nfram of the
     // packet that just arrived). txUs is the sender-side timestamp from
     // the packet header (used for telemetry only).
-    void updateDll (uint64_t endFrame, double arrivalSec, uint64_t txUs) noexcept
+    void updateDll (uint64_t endFrame, double arrivalSec, uint64_t txUs,
+                    bool original) noexcept
     {
         if (sampleRate <= 0 || period <= 0) return;
 
@@ -686,6 +710,19 @@ struct RecvStream::PeerStream
         // PI step. Anti-jump clamp to ±dllDt keeps one jittery arrival
         // from yanking the estimate.
         double err = arrivalSec - dllT0;
+
+        // Lateness against the stream's own timeline, for the arrival-jitter
+        // estimate. noteArrival() measures against the sender's timestamp,
+        // which is taken just before sendto(): anything that held the audio
+        // up before that - the sender's host or its send thread running
+        // late, a sendto() blocked by a busy Wi-Fi driver - is stamped late
+        // along with it and reads as no delay at all. This sees it. (A
+        // resend is late by design and says nothing about the link.)
+        if (original && jitterInited && err > 0.0)
+        {
+            auto& b = jitterBuckets[jitterIdx];
+            if (err > b.peak) b.peak = err;
+        }
         const int clampSign = (err > dllDt) ? 1 : (err < -dllDt) ? -1 : 0;
         if (clampSign > 0) err =  dllDt;
         if (clampSign < 0) err = -dllDt;
@@ -2583,7 +2620,8 @@ void RecvStream::parsePacket (const uint8_t* buf, int nbytes,
     // filtered output is what the audio thread reads to compute the
     // rate-loop's err each block.
     if ((hdr.flags & HF_LAST_OF_PERIOD) != 0)
-        peer->updateDll (endFrame, arrivalSec, data.tx_us);
+        peer->updateDll (endFrame, arrivalSec, data.tx_us,
+                         (hdr.flags & HF_RETRANSMIT) == 0);
 
     // Overrun guard. The receiver's adaptive resampler can only drain at
     // most ~5% faster than the sender writes — that's enough for clock-
@@ -2776,7 +2814,11 @@ void RecvStream::pullAndMix (float* const* out,
         // earns its latency back.
         p->maybeDecay (floorMs, nowSec);
 
-        if (! p->primed.load (std::memory_order_acquire)) continue;
+        if (! p->primed.load (std::memory_order_acquire))
+        {
+            if (p->rcInited) p->armReprime();
+            continue;
+        }
         const bool robust = p->robustOn.load (std::memory_order_relaxed);
 
         const int chans  = p->nchan;
@@ -2845,6 +2887,17 @@ void RecvStream::pullAndMix (float* const* out,
         // below), so dropping the surplus is inaudible.
         if (! p->rcInited)
         {
+            // The target rose between NetThread priming and this block
+            // (robust mode switching on right after the dropout that caused
+            // the re-prime, say). Nothing is playing yet: keep buffering to
+            // the new depth rather than start short of it and slew the rest
+            // in through the pitch. NetThread primes again once the ring
+            // holds it.
+            if (fillNow < prefill)
+            {
+                p->primed.store (false, std::memory_order_release);
+                continue;
+            }
             const int startFill = prefill + p->period / 2;
             if (fillNow > startFill)
             {
@@ -2853,6 +2906,14 @@ void RecvStream::pullAndMix (float* const* out,
                 curRead0 += drop;
                 fillNow   = startFill;
             }
+            // The loop's target starts on the depth just primed at, read
+            // once here. Snapping it a block later picked up whatever the
+            // target had become by then: NetThread raising it in between
+            // (robust mode switching on right after a dropout) left the
+            // loop tens of ms short of its target with nothing to slew
+            // it, and it filled up at its clamp: 70 cents flat for seconds.
+            p->prefillSmoothFrames = (double) prefill;
+            p->prefillSmoothInited = true;
         }
 
         // Smoothed prefill — exponentially low-passes the discrete
@@ -2887,7 +2948,15 @@ void RecvStream::pullAndMix (float* const* out,
                 ? (1.0 - std::exp (-(double) outputBlockSize
                                     / ((double) outputSampleRate * tauSec)))
                 : 4.4e-5;
-            p->prefillSmoothFrames += alpha * ((double) prefill - p->prefillSmoothFrames);
+            // ... and never faster than kTargetSlewMax: an exponential
+            // approach starts at its steepest, which for a 35 ms step at
+            // tau 10 s was 3500 ppm, 6 cents.
+            const double peerBlock = (outputSampleRate > 0)
+                ? (double) outputBlockSize * (double) p->sampleRate / (double) outputSampleRate
+                : (double) outputBlockSize;
+            const double maxStep = kTargetSlewMax * peerBlock;
+            p->prefillSmoothFrames += juce::jlimit (-maxStep, maxStep,
+                alpha * ((double) prefill - p->prefillSmoothFrames));
         }
         const int loopTarget = (int) std::lround (p->prefillSmoothFrames + (double) p->period / 2.0);
 
@@ -2898,6 +2967,8 @@ void RecvStream::pullAndMix (float* const* out,
         // wildly different rx-clock instant into the new loop.
         if (! p->rcInited)
         {
+            const bool   soft    = p->rcSoftReprime;
+            const double heldZ3  = p->rcHeldZ3;
             p->resetRateLoop();
             p->setLoopBw (0.5);
             p->rcInited = true;
@@ -2905,9 +2976,7 @@ void RecvStream::pullAndMix (float* const* out,
             p->rcBlocksSinceLock = 0;
             p->dllAudioPrimed   = false;
             p->dllAudioSnapsSeen = 0;
-            // Snap smoothed prefill to current prefill so re-prime
-            // doesn't introduce its own tracking transient.
-            p->prefillSmoothInited = false;
+            // (The smoothed prefill was snapped to the primed depth above.)
             // Mute the output until the rate loop stabilises. Min-mute
             // covers the fast-bw response time (~0.5 s); after that we
             // check |z2| < 5e-5 sustained as the unmute trigger. A
@@ -2935,6 +3004,19 @@ void RecvStream::pullAndMix (float* const* out,
             // first second post-prime are treated as transient
             // convergence artifacts and won't bump autoExtra.
             p->rcPrimeTimeSec = nowSec;
+
+            // Re-prime of a locked loop (armReprime): the clocks haven't
+            // changed, so resume at the learnt rate and slow bandwidth,
+            // unmuted. No convergence transient to forgive either.
+            if (soft)
+            {
+                p->rcZ3    = heldZ3;
+                p->rcRcorr = juce::jlimit (0.95, 1.05, 1.0 - heldZ3);
+                p->setLoopBw (0.05);
+                p->rcBlocksSinceLock = p->rcBlocksToFastPhase;
+                p->rcMuteActive = false;
+                p->rcPrimeTimeSec = nowSec - 2.0;
+            }
         }
 
         // Buffer depth actually held, for the latency readout: ~1 s average

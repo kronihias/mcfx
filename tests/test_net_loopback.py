@@ -34,6 +34,7 @@ expected steady-state rcorr = 1 + X*1e-6.
 
 import functools
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -617,6 +618,43 @@ def test_auto_mode_switches_on_midstream_and_off_again(tmp_path):
     assert m["measured_buf_ms"] > m["effective_buf_ms"], \
         "buffer should still be on its way down at the end of the run"
     assert m["latency_ms"] >= m["measured_buf_ms"]
+
+
+# ---------------------------------------------------------------------------
+# One link stall while playing: a dropout, then steady pitch and latency
+# ---------------------------------------------------------------------------
+
+def _pitch_spread_cents(m):
+    """Largest deviation of the measured tone from its median over the run
+    (~0.7 s windows after the first 6 s), in cents."""
+    fw = m["fundamental_hz_windows"]
+    assert len(fw) >= 10, "too few pitch windows"
+    cents = [1200.0 * math.log2(f / 1000.0) for f in fw]
+    med = statistics.median(cents)
+    return max(abs(c - med) for c in cents)
+
+
+@pytest.mark.parametrize("robust,stall_ms,floor_ms", [
+    (0, 30, 25),   # plain path: underrun, re-prime one step deeper
+    (2, 30, 25),   # auto: underrun, robust mode switches on mid-gap
+    (2, 50, 10),   # auto, low floor: the target jumps while re-priming
+    (1, 30, 25),   # robust: rides it out, deepens the buffer slowly
+])
+@_retry_once
+def test_link_stall_costs_a_dropout_not_pitch(robust, stall_ms, floor_ms, tmp_path):
+    """The link holds packets back for one stall, then delivers them in a
+    burst. Whatever the buffer does about it, the stream may drop out once
+    but must not slew the change in through the pitch: re-primes used to
+    resume the rate loop on the old buffer depth (or catch a target raised
+    in between) and play 20-90 cents off for seconds."""
+    m = run_loopback("smoke", 30, tmp_path / "m.json", robust=robust,
+                     jitter_floor_ms=floor_ms, net_stall_every=10,
+                     net_stall_ms=stall_ms, impair_until_s=11)
+    assert m["underruns"] <= 1, f"underruns={m['underruns']}"
+    spread = _pitch_spread_cents(m)
+    assert spread < 1.5, f"pitch moved {spread:.2f} cents"
+    lat = [e["latencyMs"] for e in m["trace"] if e["t"] >= 20]
+    assert max(lat) - min(lat) <= 5, f"latency still moving: {lat}"
 
 
 # ---------------------------------------------------------------------------
