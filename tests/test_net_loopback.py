@@ -657,6 +657,26 @@ def test_link_stall_costs_a_dropout_not_pitch(robust, stall_ms, floor_ms, tmp_pa
     assert max(lat) - min(lat) <= 5, f"latency still moving: {lat}"
 
 
+@pytest.mark.parametrize("drain_x", [0, 1.33])
+@_retry_once
+def test_periodic_wifi_holds_do_not_wobble_pitch(drain_x, tmp_path):
+    """A Mac receiving 36 channels over Wi-Fi saw the link hold packets for
+    ~85 ms every ~0.5 s, then hand the backlog over at once (drain_x=0) or
+    barely faster than the stream (drain_x=1.33, the link near full). The
+    arrival-time DLL read each hold as a timing step and re-anchored on it,
+    back and forth: the rate loop swung 5 cents per hold with a flood and
+    pinned at its +-5 % clamp, muted, with a slow drain. Robust mode sizes
+    the buffer for the holds; after that, nothing is audible."""
+    m = run_loopback("smoke", 40, tmp_path / "m.json", robust=2, channels=36,
+                     net_stall_every=0.52, net_stall_ms=85, net_drain_x=drain_x)
+    assert m["underruns"] <= 1, f"underruns={m['underruns']}"
+    assert m["dropout_ms"] <= 50, f"dropout {m['dropout_ms']} ms"
+    spread = _pitch_spread_cents(m)
+    assert spread < 1.5, f"pitch moved {spread:.2f} cents"
+    rc = max(abs(e["rcorr"] - 1.0) for e in m["trace"] if e["t"] >= 10)
+    assert rc < 1500e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
+
+
 # ---------------------------------------------------------------------------
 # Soak — env-gated; only runs when explicitly requested.
 # ---------------------------------------------------------------------------

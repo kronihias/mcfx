@@ -598,6 +598,8 @@ struct RecvStream::PeerStream
     // before that run started.
     int      dllClampRun    = 0;
     double   dllDtBeforeRun = 0.0;
+    double   dllRunStartSec = 0.0;   // arrival and sender frame where the
+    uint64_t dllRunStartK   = 0;     // current same-sign run (re)started
 
     // SPSC seqlock pair. NetThread writes the inactive slot and bumps
     // `dllSeq` by 2 with release ordering; audio thread acquire-loads,
@@ -734,18 +736,47 @@ struct RecvStream::PeerStream
         // term reads the step as a slower sender clock — the rate loop
         // then pins at its clamp and, since this state outlives every
         // re-prime, anti-windup resets forever. Once the same-sign clamp
-        // has lasted ~20 ms of sender time, re-anchor the phase at the
+        // has lasted ~100 ms of sender time, re-anchor the phase at the
         // actual arrival and drop whatever the run did to dllDt.
+        //
+        // Only if the run arrived at the stream's own pace (within 10 %),
+        // though. Wi-Fi holds packets back for tens of ms (power save,
+        // scans, a busy channel; every half second on some Macs) and then
+        // delivers the backlog faster than realtime - at once, or barely
+        // faster when the stream fills most of the link. Both are long
+        // runs of late packets that are catching up: jitter, which the
+        // buffer is there for. Re-anchoring on them moved the timing
+        // reference by the hold and back again, each move a kick to the
+        // rate loop (tens of cents, up to the ±5 % clamp). A run that is
+        // catching up starts its measurement over from where it is; a real
+        // step - every later packet late by the same amount - still shows
+        // up ~100 ms after the backlog is gone.
         if (clampSign != 0 && (dllClampRun == 0 || (dllClampRun > 0) == (clampSign > 0)))
         {
-            if (dllClampRun == 0) dllDtBeforeRun = dllDt;
+            if (dllClampRun == 0)
+            {
+                dllDtBeforeRun = dllDt;
+                dllRunStartSec = arrivalSec;
+                dllRunStartK   = endFrame;
+            }
             dllClampRun += clampSign;
         }
         else
         {
             dllClampRun = 0;
         }
-        const int stepRunNeed = juce::jmax (4, (int) std::ceil (0.020 / juce::jmax (1e-6, dllDt)));
+        const int stepRunNeed = juce::jmax (4, (int) std::ceil (0.100 / juce::jmax (1e-6, dllDt)));
+        if (std::abs (dllClampRun) >= stepRunNeed)
+        {
+            const double txSpan = dllDt * (double) (endFrame - dllRunStartK) / (double) period;
+            const double rxSpan = arrivalSec - dllRunStartSec;
+            if (rxSpan < 0.9 * txSpan || rxSpan > 1.1 * txSpan)
+            {
+                dllClampRun    = clampSign;
+                dllRunStartSec = arrivalSec;
+                dllRunStartK   = endFrame;
+            }
+        }
         if (std::abs (dllClampRun) >= stepRunNeed)
         {
             dllDt       = dllDtBeforeRun;
