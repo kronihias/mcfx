@@ -150,6 +150,7 @@ struct Options
     double       netStallEvery  = 0.0;
     double       netStallMs     = 0.0;
     int          netStallDrop   = 0;
+    double       netDrainX      = 0.0;    // >1: link carries this multiple of the stream rate, so a held backlog drains slowly
     int          seed           = 1;
     int          robust         = 0;      // 0 off, 1 on, 2 auto
     double       impairFromSec  = 0.0;
@@ -216,6 +217,7 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--net-stall-every") { if (! need (++i)) return false; o.netStallEvery = std::atof (argv[i]); }
         else if (a == "--net-stall-ms")    { if (! need (++i)) return false; o.netStallMs = std::atof (argv[i]); }
         else if (a == "--net-stall-drop")  { if (! need (++i)) return false; o.netStallDrop = std::atoi (argv[i]); }
+        else if (a == "--net-drain-x")     { if (! need (++i)) return false; o.netDrainX = std::atof (argv[i]); }
         else if (a == "--seed")            { if (! need (++i)) return false; o.seed = std::atoi (argv[i]); }
         else if (a == "--robust")          { if (! need (++i)) return false; o.robust = std::atoi (argv[i]); }
         else if (a == "--impair-from-s")   { if (! need (++i)) return false; o.impairFromSec = std::atof (argv[i]); }
@@ -328,6 +330,7 @@ private:
 
         std::multimap<double, Held> queue;      // release time -> packet
         double lastRelease[2] = { 0.0, 0.0 };   // per direction, keeps order
+        double lastArrival[2] = { 0.0, 0.0 };
         double lossUntil[2]   = { -1.0, -1.0 };
         double nextStallAt    = opts.netStallEvery > 0.0 ? opts.netStallEvery : 1.0e300;
         double stallUntil     = -1.0;
@@ -358,6 +361,8 @@ private:
                                         || now < opts.impairFromSec
                                         || (opts.impairUntilSec > 0.0 && now >= opts.impairUntilSec);
                     double release = now;
+                    const double prevArrival = lastArrival[dir];
+                    lastArrival[dir] = now;
                     if (! handshake)
                     {
                         // Link stall: nothing gets through until it ends.
@@ -397,6 +402,12 @@ private:
                                               && uniform() < opts.reorderPct * 0.01;
                         if (! overtake)
                         {
+                            // Finite link rate: each packet takes its share of
+                            // the sender's pacing divided by --net-drain-x, so
+                            // a backlog after a stall drains at that multiple.
+                            if (opts.netDrainX > 1.0)
+                                release = juce::jmax (release, lastRelease[dir]
+                                                      + juce::jmax (0.0, now - prevArrival) / opts.netDrainX);
                             release = juce::jmax (release, lastRelease[dir]);
                             lastRelease[dir] = release;
                         }
@@ -545,7 +556,11 @@ struct Driver
             std::cerr << "receiver listening on UDP " << recvPort << "\n";
             captureMaxFrames = (int) (opts.recvSampleRate
                                       * juce::jmin (opts.durationSec, opts.captureSeconds));
-            capture.assign ((size_t) opts.channels, std::vector<float> ((size_t) captureMaxFrames, 0.0f));
+            // Keep only the first and last channel: the analysis reads those,
+            // and a full capture of a long many-channel run is gigabytes.
+            capture.assign ((size_t) opts.channels, std::vector<float>());
+            capture.front().assign ((size_t) captureMaxFrames, 0.0f);
+            capture.back().assign ((size_t) captureMaxFrames, 0.0f);
             return true;
         }
         recv.prepareToPlay (opts.recvSampleRate, opts.recvPeriod, opts.channels);
@@ -772,9 +787,10 @@ struct Driver
                     const int room  = captureMaxFrames - captureFramesNow;
                     const int copyN = juce::jmin (opts.recvPeriod, room);
                     for (int c = 0; c < opts.channels; ++c)
-                        std::memcpy (capture[(size_t) c].data() + captureFramesNow,
-                                     chanPtrs[(size_t) c],
-                                     (size_t) copyN * sizeof (float));
+                        if (! capture[(size_t) c].empty())
+                            std::memcpy (capture[(size_t) c].data() + captureFramesNow,
+                                         chanPtrs[(size_t) c],
+                                         (size_t) copyN * sizeof (float));
                     captureFramesNow += copyN;
                 }
             }
@@ -1518,7 +1534,16 @@ int main (int argc, char** argv)
     // robust-mode buffer target settling on the measured jitter).
     double dropoutMs = -1.0; int clicks = -1;
     if (opts.impaired() || opts.role == "recv")
+    {
         d.measureDamage (0, 6.0, dropoutMs, clicks);
+        if (opts.role == "recv" && opts.channels > 1)
+        {
+            double lastMs = -1.0; int lastClicks = -1;
+            d.measureDamage (opts.channels - 1, 6.0, lastMs, lastClicks);
+            dropoutMs = juce::jmax (dropoutMs, lastMs);
+            clicks    = juce::jmax (clicks, lastClicks);
+        }
+    }
 
     d.teardown();
 
