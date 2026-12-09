@@ -185,13 +185,11 @@ bool Mcfx_convolverAudioProcessor::silenceInProducesSilenceOut() const
 
 double Mcfx_convolverAudioProcessor::getTailLengthSeconds() const
 {
-    if (_configLoaded)
-    {
-        // TODO: return length...
-        return 0.0;
-    } else {
-        return 0.0;
-    }
+    // the longest impulse response; zero while no configuration is loaded
+    if (_configLoaded && _SampleRate > 0.0)
+        return (double) conv_data.getMaxLength() / _SampleRate;
+
+    return 0.0;
 }
 
 int Mcfx_convolverAudioProcessor::getNumPrograms()

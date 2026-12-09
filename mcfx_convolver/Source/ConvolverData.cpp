@@ -174,7 +174,7 @@ int ConvolverData::getLength(int id)
         return 0;
 }
 
-int ConvolverData::getMaxLength()
+int ConvolverData::getMaxLength() const
 {
     return MaxLen;
 }

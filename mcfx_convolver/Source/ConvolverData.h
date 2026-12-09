@@ -54,7 +54,7 @@ public:
     int getOutCh(int id); // get the input channel for the corresponding IR
     int getLength(int id);
 
-    int getMaxLength();
+    int getMaxLength() const;
     double getMaxLengthInSeconds();
 
     // set the target samplerate -> ir gets resampled if added with different samplingrate

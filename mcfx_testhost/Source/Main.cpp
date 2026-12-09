@@ -295,15 +295,31 @@ public:
                         juce::AudioProcessor::copyXmlToBinary(outerXml, outerBin);
                         plugin->setStateInformation(outerBin.getData(), (int)outerBin.getSize());
 
-                        // The convolver loads its IR on a background thread.
-                        // The plugin is wrapped by JUCE's VST3PluginInstance so
-                        // we can't cast it to Thread*.  Sleep to allow loading.
-                        std::cerr << "mcfx_testhost: waiting 3 s for IR loading\n";
-                        // Pump the message loop while waiting — JUCE's VST3 host bridge
-            // uses AsyncUpdaters on the message thread to propagate plugin
-            // state changes like setLatencySamples (kLatencyChanged). A plain
-            // Thread::sleep would block those updates from being applied.
-            MessageManager::getInstance()->runDispatchLoopUntil(3000);
+                        // The convolver loads its IR on a background thread and
+                        // outputs silence until it is done. How long that takes
+                        // depends on the partition sizes (FFTW plans every level
+                        // with FFTW_MEASURE), so a fixed wait is either too long
+                        // or too short. The plug-in reports the IR length as its
+                        // tail once the configuration is loaded: wait for that.
+                        //
+                        // Pump the message loop while waiting — JUCE's VST3 host
+                        // bridge uses AsyncUpdaters on the message thread to
+                        // propagate plugin state changes like setLatencySamples
+                        // (kLatencyChanged). A plain Thread::sleep would block
+                        // those updates from being applied.
+                        const double waitStart = Time::getMillisecondCounterHiRes();
+                        const double waitLimitMs = 60000.0;
+                        bool loaded = false;
+                        while (Time::getMillisecondCounterHiRes() - waitStart < waitLimitMs)
+                        {
+                            MessageManager::getInstance()->runDispatchLoopUntil(50);
+                            if (plugin->getTailLengthSeconds() > 0.0) { loaded = true; break; }
+                        }
+                        // the latency is set right after the tail becomes visible
+                        MessageManager::getInstance()->runDispatchLoopUntil(250);
+                        std::cerr << "mcfx_testhost: config "
+                                  << (loaded ? "loaded after " : "NOT loaded after ")
+                                  << (int) (Time::getMillisecondCounterHiRes() - waitStart) << " ms\n";
                     }
                     else
                     {
