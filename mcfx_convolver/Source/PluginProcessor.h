@@ -143,7 +143,7 @@ public:
 
     unsigned int getBufferSize();
     // largest sizes offered in the editor; the FFT is twice the partition size
-    enum { kMaxFirstPartSize = 16384, kMaxPartSize = 32768 };
+    enum { kMaxFirstPartSize = 32768, kMaxPartSize = 32768 };
 
     unsigned int getConvBufferSize();
     unsigned int getMaxPartitionSize();

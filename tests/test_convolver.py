@@ -261,12 +261,13 @@ def test_first_partition_equals_max_partition_long_ir():
 
 @pytest.mark.parametrize("first_part,max_part", [
     (16384, 16384),   # largest first partition, uniform
-    (16384, 32768),   # largest first and maximum partition
+    (16384, 32768),
+    (32768, 32768),   # largest first and maximum partition, uniform
     (512,   32768),   # seven levels, 512 ... 32768
 ])
 def test_large_partitions_match_scipy(first_part, max_part):
     """
-    First partition up to 16384 and maximum partition up to 32768 (FFT 65536),
+    First and maximum partition up to 32768 (FFT 65536),
     for linear-phase FIRs whose peak sits tens of thousands of samples in.
     The host block stays at 512, so the first partition adds latency that the
     plug-in has to report correctly (the testhost strips it).
