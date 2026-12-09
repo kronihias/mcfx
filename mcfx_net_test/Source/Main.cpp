@@ -122,6 +122,8 @@ struct Options
     double       senderPaceSampleRate = 0.0;
     double       recvPaceSampleRate   = 0.0;
     int          senderPeriod  = 64;
+    int          wireBits      = 32;      // sender wire format: 16, 24 (PCM) or 32 (float)
+    SampleFormat wireFormat() const { return wireBits == 16 ? SF_INT16 : wireBits == 24 ? SF_INT24 : SF_FLOAT32; }
     int          recvPeriod    = 64;
     int          channels      = 4;
     double       burstMultiplier = 1.0;   // sender push rate as multiple of realtime, scenario-specific
@@ -150,6 +152,7 @@ struct Options
     double       netStallEvery  = 0.0;
     double       netStallMs     = 0.0;
     int          netStallDrop   = 0;
+    double       netStallDelayMs = 0.0;   // >0: a stall delays every packet by this much instead of holding them
     double       netDrainX      = 0.0;    // >1: link carries this multiple of the stream rate, so a held backlog drains slowly
     int          seed           = 1;
     int          robust         = 0;      // 0 off, 1 on, 2 auto
@@ -199,6 +202,7 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--sender-pace-sr")  { if (! need (++i)) return false; o.senderPaceSampleRate = std::atof (argv[i]); }
         else if (a == "--recv-pace-sr")    { if (! need (++i)) return false; o.recvPaceSampleRate = std::atof (argv[i]); }
         else if (a == "--sender-period")   { if (! need (++i)) return false; o.senderPeriod = std::atoi (argv[i]); }
+        else if (a == "--wire-bits")       { if (! need (++i)) return false; o.wireBits = std::atoi (argv[i]); }
         else if (a == "--recv-period")     { if (! need (++i)) return false; o.recvPeriod = std::atoi (argv[i]); }
         else if (a == "--channels")        { if (! need (++i)) return false; o.channels = std::atoi (argv[i]); }
         else if (a == "--burst-multiplier"){ if (! need (++i)) return false; o.burstMultiplier = std::atof (argv[i]); }
@@ -217,6 +221,7 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--net-stall-every") { if (! need (++i)) return false; o.netStallEvery = std::atof (argv[i]); }
         else if (a == "--net-stall-ms")    { if (! need (++i)) return false; o.netStallMs = std::atof (argv[i]); }
         else if (a == "--net-stall-drop")  { if (! need (++i)) return false; o.netStallDrop = std::atoi (argv[i]); }
+        else if (a == "--net-stall-delay-ms") { if (! need (++i)) return false; o.netStallDelayMs = std::atof (argv[i]); }
         else if (a == "--net-drain-x")     { if (! need (++i)) return false; o.netDrainX = std::atof (argv[i]); }
         else if (a == "--seed")            { if (! need (++i)) return false; o.seed = std::atoi (argv[i]); }
         else if (a == "--robust")          { if (! need (++i)) return false; o.robust = std::atoi (argv[i]); }
@@ -330,7 +335,6 @@ private:
 
         std::multimap<double, Held> queue;      // release time -> packet
         double lastRelease[2] = { 0.0, 0.0 };   // per direction, keeps order
-        double lastArrival[2] = { 0.0, 0.0 };
         double lossUntil[2]   = { -1.0, -1.0 };
         double nextStallAt    = opts.netStallEvery > 0.0 ? opts.netStallEvery : 1.0e300;
         double stallUntil     = -1.0;
@@ -361,8 +365,6 @@ private:
                                         || now < opts.impairFromSec
                                         || (opts.impairUntilSec > 0.0 && now >= opts.impairUntilSec);
                     double release = now;
-                    const double prevArrival = lastArrival[dir];
-                    lastArrival[dir] = now;
                     if (! handshake)
                     {
                         // Link stall: nothing gets through until it ends.
@@ -394,7 +396,11 @@ private:
 
                         if (opts.netJitterMs > 0.0)
                             release = now + uniform() * opts.netJitterMs * 1e-3;
-                        if (now < stallUntil)
+                        // A stall holds everything until it ends, or with
+                        // --net-stall-delay-ms just carries it that much late.
+                        if (now < stallUntil && opts.netStallDelayMs > 0.0)
+                            release = juce::jmax (release, now + opts.netStallDelayMs * 1e-3);
+                        else if (now < stallUntil)
                             release = juce::jmax (release, stallUntil);
                         // A wireless link delays packets but rarely swaps
                         // them: later packets queue behind earlier ones.
@@ -402,12 +408,15 @@ private:
                                               && uniform() < opts.reorderPct * 0.01;
                         if (! overtake)
                         {
-                            // Finite link rate: each packet takes its share of
-                            // the sender's pacing divided by --net-drain-x, so
-                            // a backlog after a stall drains at that multiple.
-                            if (opts.netDrainX > 1.0)
-                                release = juce::jmax (release, lastRelease[dir]
-                                                      + juce::jmax (0.0, now - prevArrival) / opts.netDrainX);
+                            // Finite link rate, --net-drain-x times the stream's
+                            // audio byte rate: each packet takes its size over
+                            // that rate, so a backlog after a stall drains at
+                            // that multiple of realtime.
+                            if (dir == 0 && opts.netDrainX > 1.0)
+                            {
+                                const double streamBytesPerSec = opts.channels * opts.senderSampleRate * opts.wireBits / 8.0;
+                                release = juce::jmax (release, lastRelease[dir] + (double) n / (opts.netDrainX * streamBytesPerSec));
+                            }
                             release = juce::jmax (release, lastRelease[dir]);
                             lastRelease[dir] = release;
                         }
@@ -537,7 +546,7 @@ struct Driver
             if (opts.peerHost.isEmpty() || opts.port <= 0)
             { errorMsg = "--role send needs --peer and --port"; return false; }
             send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
-                                opts.channels, SF_FLOAT32);
+                                opts.channels, opts.wireFormat());
             if (! send.addTarget (opts.peerHost, opts.port))
             { errorMsg = "addTarget failed"; return false; }
             return true;
@@ -566,7 +575,7 @@ struct Driver
         recv.prepareToPlay (opts.recvSampleRate, opts.recvPeriod, opts.channels);
 
         send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
-                            opts.channels, SF_FLOAT32);
+                            opts.channels, opts.wireFormat());
 
         if (opts.jitterFloorMs >= 0) recv.setJitterFloorMs (opts.jitterFloorMs);
         recv.setRobustMode (opts.robust == 2 ? RecvStream::RobustMode::Auto
@@ -704,7 +713,7 @@ struct Driver
                 reprepared = true;
                 std::this_thread::sleep_for (std::chrono::duration<double, std::milli> (opts.stallMs));
                 send.prepareToPlay (opts.senderSampleRate, opts.senderPeriod,
-                                    opts.channels, SF_FLOAT32);
+                                    opts.channels, opts.wireFormat());
                 next = std::chrono::steady_clock::now();   // no catch-up burst
             }
             // Host stops calling processBlock for a moment (CPU spike,
