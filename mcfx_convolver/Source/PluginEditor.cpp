@@ -426,13 +426,17 @@ void Mcfx_convolverAudioProcessorEditor::UpdateText()
     int sel = 0;
     unsigned int val = 0;
 
-    for (int i=0; val < 8192; i++) {
+    for (int i=0; ; i++) {
 
-        val = (unsigned int)floor(buf*pow(2,i));
+        val = buf << i;
+
+        // the engine rounds up to a power of two, the host block size itself is always offered
+        if (i > 0 && nextPowerOfTwo((int)val) > Mcfx_convolverAudioProcessor::kMaxFirstPartSize)
+            break;
 
         box_conv_buffer.addItem(String(val), i+1);
 
-        if (val == conv_buf)
+        if ((unsigned int)nextPowerOfTwo((int)val) == conv_buf)
             sel = i;
     }
     box_conv_buffer.setSelectedItemIndex(sel, dontSendNotification);
@@ -441,9 +445,12 @@ void Mcfx_convolverAudioProcessorEditor::UpdateText()
     sel = 0;
     val = 0;
     unsigned int max_part_size = ourProcessor->getMaxPartitionSize();
-    for (int i=0; val < 8192; i++) {
+    for (int i=0; ; i++) {
 
-      val = (unsigned int)floor(conv_buf*pow(2,i));
+      val = conv_buf << i;
+
+      if (i > 0 && val > (unsigned int)Mcfx_convolverAudioProcessor::kMaxPartSize)
+        break;
 
       box_maxpart.addItem(String(val), i+1);
 

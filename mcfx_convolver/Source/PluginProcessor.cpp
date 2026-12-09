@@ -33,7 +33,8 @@
 #define CONVPROC_SCHEDULER_CLASS SCHED_FIFO
 #define THREAD_SYNC_MODE true
 
-#define MAX_PART_SIZE 8192
+#define MAX_PART_SIZE Mcfx_convolverAudioProcessor::kMaxPartSize
+#define DEFAULT_MAX_PART_SIZE 8192
 //==============================================================================
 Mcfx_convolverAudioProcessor::Mcfx_convolverAudioProcessor() :
     AudioProcessor (
@@ -51,7 +52,7 @@ Mcfx_convolverAudioProcessor::Mcfx_convolverAudioProcessor() :
     _min_in_ch(0),
     _min_out_ch(0),
     _num_conv(0),
-    _MaxPartSize(MAX_PART_SIZE),
+    _MaxPartSize(DEFAULT_MAX_PART_SIZE),
     _isProcessing(false),
     _configLoaded(false),
     _paramReload(false),
@@ -784,7 +785,7 @@ void Mcfx_convolverAudioProcessor::LoadConfiguration(File configFile, const Stri
     zita_conv.start_process(CONVPROC_SCHEDULER_PRIORITY, CONVPROC_SCHEDULER_CLASS);
 
 #else
-    _MaxPartSize = jmin(MAX_PART_SIZE, nextPowerOfTwo(_MaxPartSize));
+    _MaxPartSize = (unsigned int) jmin((int)MAX_PART_SIZE, nextPowerOfTwo((int)_MaxPartSize));
 
     // Safe mode for hosts that send irregular blocks (shared with
     // mcfx_mimoeq's long FIRs, see common/ConvolverSafeMode.h).
