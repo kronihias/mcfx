@@ -600,6 +600,8 @@ struct RecvStream::PeerStream
     double   dllDtBeforeRun = 0.0;
     double   dllRunStartSec = 0.0;   // arrival and sender frame where the
     uint64_t dllRunStartK   = 0;     // current same-sign run (re)started
+    double   dllRunFloor[3] = {};    // per third of the run: the error closest to zero
+    int      dllHoldRun     = 0;     // consecutive late clamped updates
 
     // SPSC seqlock pair. NetThread writes the inactive slot and bumps
     // `dllSeq` by 2 with release ordering; audio thread acquire-loads,
@@ -635,6 +637,7 @@ struct RecvStream::PeerStream
     {
         dllInited            = false;
         dllClampRun          = 0;
+        dllHoldRun           = 0;
         dllAudioPrimed       = false;
         dllAudioSnapsSeen    = 0;
         smoothedNetSpreadSec = 0.0;
@@ -726,6 +729,7 @@ struct RecvStream::PeerStream
             if (err > b.peak) b.peak = err;
         }
         const int clampSign = (err > dllDt) ? 1 : (err < -dllDt) ? -1 : 0;
+        const double rawErr = err;
         if (clampSign > 0) err =  dllDt;
         if (clampSign < 0) err = -dllDt;
 
@@ -736,60 +740,95 @@ struct RecvStream::PeerStream
         // term reads the step as a slower sender clock — the rate loop
         // then pins at its clamp and, since this state outlives every
         // re-prime, anti-windup resets forever. Once the same-sign clamp
-        // has lasted ~100 ms of sender time, re-anchor the phase at the
-        // actual arrival and drop whatever the run did to dllDt.
+        // has lasted ~500 ms of sender time, re-anchor the phase on it and
+        // drop whatever the run did to dllDt.
         //
-        // Only if the run arrived at the stream's own pace (within 10 %),
-        // though. Wi-Fi holds packets back for tens of ms (power save,
-        // scans, a busy channel; every half second on some Macs) and then
-        // delivers the backlog faster than realtime - at once, or barely
-        // faster when the stream fills most of the link. Both are long
-        // runs of late packets that are catching up: jitter, which the
+        // Only if it looks like a step, though: the run arrived at the
+        // stream's own pace (within 10 %), and its floor - in each third
+        // of the run, the error closest to zero; jitter only adds to it -
+        // stayed put. Wi-Fi holds packets back for tens of ms (power save,
+        // scans, a busy channel; every half second at times), delivers the
+        // backlog at once or barely faster than realtime, or carries
+        // everything some ms late for a while and then not. Those runs
+        // catch up, ramp, or end within a few hundred ms: jitter, which the
         // buffer is there for. Re-anchoring on them moved the timing
-        // reference by the hold and back again, each move a kick to the
-        // rate loop (tens of cents, up to the ±5 % clamp). A run that is
-        // catching up starts its measurement over from where it is; a real
-        // step - every later packet late by the same amount - still shows
-        // up ~100 ms after the backlog is gone.
+        // reference by the delay and back again, each move a kick to the
+        // rate loop (tens of cents, up to the ±5 % clamp). A run that fails
+        // either test starts over from where it is; a real step - a sender
+        // that stalled and stays behind - is re-anchored on its floor half
+        // a second in.
+        const int stepRunNeed = juce::jmax (6, (int) std::ceil (0.500 / juce::jmax (1e-6, dllDt)));
+        auto restartRun = [&]
+        {
+            dllRunStartSec = arrivalSec;
+            dllRunStartK   = endFrame;
+            dllRunFloor[0] = dllRunFloor[1] = dllRunFloor[2] = rawErr;
+        };
         if (clampSign != 0 && (dllClampRun == 0 || (dllClampRun > 0) == (clampSign > 0)))
         {
             if (dllClampRun == 0)
             {
                 dllDtBeforeRun = dllDt;
-                dllRunStartSec = arrivalSec;
-                dllRunStartK   = endFrame;
+                restartRun();
             }
+            const int n     = std::abs (dllClampRun);   // updates before this one
+            const int third = juce::jmin (2, 3 * n / stepRunNeed);
+            if (third != juce::jmin (2, 3 * juce::jmax (0, n - 1) / stepRunNeed))
+                dllRunFloor[third] = rawErr;            // first update of a new third
+            else if (std::abs (rawErr) < std::abs (dllRunFloor[third]))
+                dllRunFloor[third] = rawErr;
             dllClampRun += clampSign;
         }
         else
         {
             dllClampRun = 0;
         }
-        const int stepRunNeed = juce::jmax (4, (int) std::ceil (0.100 / juce::jmax (1e-6, dllDt)));
         if (std::abs (dllClampRun) >= stepRunNeed)
         {
             const double txSpan = dllDt * (double) (endFrame - dllRunStartK) / (double) period;
             const double rxSpan = arrivalSec - dllRunStartSec;
-            if (rxSpan < 0.9 * txSpan || rxSpan > 1.1 * txSpan)
+            const double fLo = juce::jmin (dllRunFloor[0], dllRunFloor[1], dllRunFloor[2]);
+            const double fHi = juce::jmax (dllRunFloor[0], dllRunFloor[1], dllRunFloor[2]);
+            const bool   flat = std::abs (dllRunFloor[2]) >= 2.0 * dllDt
+                             && fHi - fLo <= juce::jmax (2.0 * dllDt, 0.25 * std::abs (dllRunFloor[2]));
+            if (rxSpan < 0.9 * txSpan || rxSpan > 1.1 * txSpan || ! flat)
             {
-                dllClampRun    = clampSign;
-                dllRunStartSec = arrivalSec;
-                dllRunStartK   = endFrame;
+                dllClampRun = clampSign;
+                restartRun();
             }
         }
         if (std::abs (dllClampRun) >= stepRunNeed)
         {
             dllDt       = dllDtBeforeRun;
-            dllT0       = arrivalSec;
+            dllT0      += dllRunFloor[2];
             dllClampRun = 0;
+            dllHoldRun  = 0;
             setDllBw (0.05);
             publishDllSnap (endFrame, dllT0, dllDt);
             dllT0 += dllDt;
             return;
         }
 
-        dllT0 += dllW1 * err;
-        dllDt += dllW2 * err;
+        // Coast through a hold. Network delay only ever adds: a link that
+        // holds packets back for tens of ms (Wi-Fi does, every half second
+        // at times) yields long runs of late arrivals and no early ones.
+        // Fed to the PI, even clamped, they pull its line later and, through
+        // the integral, read as a slower sender clock - the rate loop then
+        // follows a line that wanders by over 1000 ppm on a perfectly
+        // steady sender. Ordinary jitter changes sign every few packets; so
+        // past ~10 ms of late clamped errors in a row the DLL stops
+        // listening and runs on its prediction until arrivals come back in
+        // range. Early arrivals are always heard: the network cannot make a
+        // packet early, so they mean the line itself is late (it may have
+        // started on a held packet).
+        if (clampSign > 0) ++dllHoldRun;
+        else               dllHoldRun = 0;
+        const int holdCoast = juce::jmax (2, (int) std::ceil (0.010 / juce::jmax (1e-6, dllDt)));
+        if (dllHoldRun <= holdCoast)
+        {
+            dllT0 += dllW1 * err;
+            dllDt += dllW2 * err;
+        }
 
         // Refresh PI coefficients in case dllDt drifted significantly
         // (clock skew slowly changes the operating point). Cheap.

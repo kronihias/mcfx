@@ -58,6 +58,8 @@ def main():
     ap.add_argument("--period", type=int, default=64)
     ap.add_argument("--recv-period", type=int, default=0)
     ap.add_argument("--channels", type=int, default=4)
+    ap.add_argument("--wire-bits", type=int, choices=[16, 24, 32], default=32,
+                    help="sender wire format: 16/24-bit PCM or 32-bit float")
     ap.add_argument("--port", type=int, default=47123)
     ap.add_argument("--extra-recv", default="")
     ap.add_argument("--out", default="net_two_host.json")
@@ -80,7 +82,7 @@ def main():
         send_cmd = ["ssh", a.remote, a.remote_bin]
     send_args = ["--role", "send", "--peer", recv_ip, "--port", str(a.port), "--scenario", "smoke",
                  "--duration-sec", str(send_dur), "--sender-period", str(a.period),
-                 "--channels", str(a.channels), "-v"]
+                 "--channels", str(a.channels), "--wire-bits", str(a.wire_bits), "-v"]
     send_cmd = send_cmd + send_args if send_cmd[0] != "ssh" else send_cmd[:2] + [" ".join(send_cmd[2:] + send_args)]
 
     rlog = open(a.out + ".recv.log", "w"); slog = open(a.out + ".send.log", "w")
@@ -94,7 +96,8 @@ def main():
     m = json.load(open(a.out))
     if m.get("internal_error"):
         sys.exit("receiver error: " + m.get("error_message", ""))
-    print(f"== {a.direction}  robust={a.robust}  period={a.period}/{rp}  {a.duration:.0f}s")
+    print(f"== {a.direction}  robust={a.robust}  period={a.period}/{rp}  {a.channels} ch  "
+          f"{a.wire_bits}-bit  {a.duration:.0f}s")
     for k, v in summarize(m, 6.0).items():
         print(f"  {k:10s} {v}")
     if a.trace:

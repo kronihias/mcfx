@@ -657,24 +657,32 @@ def test_link_stall_costs_a_dropout_not_pitch(robust, stall_ms, floor_ms, tmp_pa
     assert max(lat) - min(lat) <= 5, f"latency still moving: {lat}"
 
 
-@pytest.mark.parametrize("drain_x", [0, 1.33])
+@pytest.mark.parametrize("pattern", [
+    dict(net_stall_ms=85),                          # hold, then the backlog at once
+    dict(net_stall_ms=85, net_drain_x=1.33),        # hold, drained barely faster than realtime
+    dict(net_stall_ms=150, net_stall_delay_ms=60),  # everything 60 ms late for 150 ms
+], ids=["flood", "slow-drain", "delay"])
 @_retry_once
-def test_periodic_wifi_holds_do_not_wobble_pitch(drain_x, tmp_path):
-    """A Mac receiving 36 channels over Wi-Fi saw the link hold packets for
-    ~85 ms every ~0.5 s, then hand the backlog over at once (drain_x=0) or
-    barely faster than the stream (drain_x=1.33, the link near full). The
-    arrival-time DLL read each hold as a timing step and re-anchored on it,
-    back and forth: the rate loop swung 5 cents per hold with a flood and
-    pinned at its +-5 % clamp, muted, with a slow drain. Robust mode sizes
-    the buffer for the holds; after that, nothing is audible."""
+def test_periodic_wifi_holds_do_not_wobble_pitch(pattern, tmp_path):
+    """36 channels over Wi-Fi to a Mac: every ~0.5 s the link held packets
+    back for ~85 ms and then handed them over at once, drained them barely
+    faster than the stream, or carried everything late for a while. The
+    arrival-time DLL read these as timing steps and re-anchored on them,
+    back and forth (5 cents per hold up to the +-5 % clamp, muted), and
+    with the steps fixed, its integral read the one-sided lateness as a
+    slower sender and let the rate loop wander by over a cent. Robust mode
+    sizes the buffer for the holds; after that, nothing is audible."""
     m = run_loopback("smoke", 40, tmp_path / "m.json", robust=2, channels=36,
-                     net_stall_every=0.52, net_stall_ms=85, net_drain_x=drain_x)
+                     net_stall_every=0.52, **pattern)
     assert m["underruns"] <= 1, f"underruns={m['underruns']}"
     assert m["dropout_ms"] <= 50, f"dropout {m['dropout_ms']} ms"
     spread = _pitch_spread_cents(m)
     assert spread < 1.5, f"pitch moved {spread:.2f} cents"
+    cents = [1200.0 * math.log2(f / 1000.0) for f in m["fundamental_hz_windows"]]
+    off = statistics.median(cents)
+    assert abs(off) < 0.75, f"pitch {off:+.2f} cents off"
     rc = max(abs(e["rcorr"] - 1.0) for e in m["trace"] if e["t"] >= 10)
-    assert rc < 1500e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
+    assert rc < 1000e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
 
 
 # ---------------------------------------------------------------------------
