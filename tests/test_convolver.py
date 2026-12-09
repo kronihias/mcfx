@@ -91,7 +91,9 @@ def write_convolver_config(config_path: str, ir_wav_path: str,
 
 def run_convolver(audio: np.ndarray, ir_1d: np.ndarray,
                   n_channels: int = N_CH, blocksize: int = 512,
-                  timeout: float = 120.0) -> np.ndarray:
+                  timeout: float = 120.0,
+                  first_part: int | None = None,
+                  max_part: int | None = None) -> np.ndarray:
     """
     Run audio through mcfx_convolver via testhost, return output array.
     audio:  (n_channels, n_samples) float32
@@ -123,6 +125,10 @@ def run_convolver(audio: np.ndarray, ir_1d: np.ndarray,
         # (index 0 in the convolver — a string param via setStateInformation).
         # For testhost we pass it as a special key.
         params = {"Config File": cfg_path}
+        if first_part is not None:
+            params["ConvBufferSize"] = first_part
+        if max_part is not None:
+            params["MaxPartSize"] = max_part
         with open(params_json, "w") as f:
             json.dump(params, f)
 
@@ -242,6 +248,37 @@ def test_first_partition_equals_max_partition_long_ir():
     audio = (rng.standard_normal((N_CH, 12 * blocksize)) * 0.1).astype(np.float32)
 
     out = run_convolver(audio, ir, blocksize=blocksize, timeout=60.0)
+
+    from scipy.signal import fftconvolve
+    for ch in range(N_CH):
+        ref = fftconvolve(audio[ch].astype(np.float64),
+                          ir.astype(np.float64))[:audio.shape[1]].astype(np.float32)
+        np.testing.assert_allclose(
+            out[ch], ref, atol=1e-3,
+            err_msg=f"Channel {ch}: scipy vs plugin mismatch"
+        )
+
+
+@pytest.mark.parametrize("first_part,max_part", [
+    (16384, 16384),   # largest first partition, uniform
+    (16384, 32768),   # largest first and maximum partition
+    (512,   32768),   # seven levels, 512 ... 32768
+])
+def test_large_partitions_match_scipy(first_part, max_part):
+    """
+    First partition up to 16384 and maximum partition up to 32768 (FFT 65536),
+    for linear-phase FIRs whose peak sits tens of thousands of samples in.
+    The host block stays at 512, so the first partition adds latency that the
+    plug-in has to report correctly (the testhost strips it).
+    """
+    rng = np.random.default_rng(7)
+    ir_length = 150000
+    # linear-phase-like: peak in the middle of the IR
+    env = np.exp(-np.abs(np.arange(ir_length) - ir_length // 2) / 15000.0)
+    ir = (rng.standard_normal(ir_length) * env * 0.03).astype(np.float32)
+    audio = (rng.standard_normal((N_CH, 8 * SR)) * 0.1).astype(np.float32)
+
+    out = run_convolver(audio, ir, first_part=first_part, max_part=max_part)
 
     from scipy.signal import fftconvolve
     for ch in range(N_CH):

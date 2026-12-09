@@ -142,6 +142,9 @@ public:
     void LoadPresetByName(String presetName);
 
     unsigned int getBufferSize();
+    // largest sizes offered in the editor; the FFT is twice the partition size
+    enum { kMaxFirstPartSize = 16384, kMaxPartSize = 32768 };
+
     unsigned int getConvBufferSize();
     unsigned int getMaxPartitionSize();
     void setConvBufferSize(unsigned int bufsize);

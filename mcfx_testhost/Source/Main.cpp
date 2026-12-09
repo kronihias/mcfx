@@ -274,8 +274,11 @@ public:
                         XmlElement innerXml("MYPLUGINSETTINGS");
                         innerXml.setAttribute("presetDir",   cfgFile.getParentDirectory().getFullPathName());
                         innerXml.setAttribute("activePreset", cfgFile.getFileName());
-                        innerXml.setAttribute("ConvBufferSize", (int)blockSize);
-                        innerXml.setAttribute("MaxPartSize",    8192);
+                        // optional keys: first / maximum partition size
+                        innerXml.setAttribute("ConvBufferSize", obj->hasProperty("ConvBufferSize")
+                                                                    ? (int) obj->getProperty("ConvBufferSize") : (int)blockSize);
+                        innerXml.setAttribute("MaxPartSize",    obj->hasProperty("MaxPartSize")
+                                                                    ? (int) obj->getProperty("MaxPartSize") : 8192);
                         innerXml.setAttribute("storeConfigDataInProject", 0);
 
                         MemoryBlock innerBin;
