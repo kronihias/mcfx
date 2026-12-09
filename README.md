@@ -310,6 +310,7 @@ Use **cmake-gui** or **cmake/ccmake** from the terminal.
 ### Unreleased
 
 - `mcfx_convolver`: first and maximum partition size up to 32768 (was 8192), for long linear-phase FIRs at high sample rates. The default maximum stays 8192. A large first partition is computed in one audio callback, so it can cause CPU spikes at small host block sizes.
+- `mcfx_convolver`: reports the length of the longest impulse response as its tail, so hosts that honour the tail no longer cut it off (was always zero).
 
 ### 0.9.3 (2026-11-20)
 
