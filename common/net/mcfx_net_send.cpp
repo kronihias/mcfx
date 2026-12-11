@@ -87,6 +87,9 @@ public:
 
         while (! threadShouldExit())
         {
+            if (const int ms = owner.testStallMs.exchange (0, std::memory_order_relaxed); ms > 0)
+                juce::Thread::sleep (ms);
+
             // Log fast-mode transitions flagged by the audio thread.
             if (const bool fast = owner.fastModeActive.load (std::memory_order_relaxed);
                 fast != loggedFastMode)
@@ -265,9 +268,14 @@ void SendStream::prepareToPlay (double sampleRate, int blockSize,
     ringFormat      = fmt;
     wireFormat.store (fmt, std::memory_order_release);
 
-    // >= 4 blocks and ~40 ms of headroom for a late SendThread or bunched
-    // host blocks; no added latency, SendThread drains above kBacklogBlocks.
-    const int headroomBlocks = (int) std::ceil (0.04 * sampleRate / blockSize) + 1;
+    // Headroom for a late SendThread or bunched host blocks; no added
+    // latency, SendThread drains above kBacklogBlocks. A full FIFO drops a
+    // whole block, which the receiver can't see (the frame count skips
+    // it): an audible click. The SendThread does get held up for tens of
+    // ms (a sendto() waiting on a send queue the link has stopped
+    // draining, a scheduling hiccup), so keep as much as the receiver's
+    // robust buffer could absorb as a late burst. 36 ch: ~1.5 MB.
+    const int headroomBlocks = (int) std::ceil (0.25 * sampleRate / blockSize) + 1;
     const int capacity = juce::jmax (4, headroomBlocks) * blockSize * numChannels;
     ringBuffer.assign (static_cast<size_t> (capacity), 0.0f);
     fifo = std::make_unique<juce::AbstractFifo> (capacity);

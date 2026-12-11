@@ -140,6 +140,8 @@ struct Options
     double       stallAtSec     = -1.0;   // stop pushing for stallMs at this time
     double       stallMs        = 50.0;   // length of the --stall-at / --reprepare-at gap
     double       rewindAtSec    = -1.0;   // set the sender frame counter to 0 at this time
+    double       sendStallEvery = 0.0;    // >0: hold the sender's SendThread up this often (s) ...
+    double       sendStallMs    = 0.0;    // ... for this long, while the audio thread keeps pushing
     double       counterStart   = -1.0;   // seed the sender frame counter before the run
     // Report tail_* metrics: is the end of the run still carrying audio?
     // Needs captureSeconds >= durationSec.
@@ -163,7 +165,8 @@ struct Options
     bool impaired() const
     {
         return lossPct > 0.0 || netJitterMs > 0.0 || reorderPct > 0.0
-            || (netStallEvery > 0.0 && netStallMs > 0.0);
+            || (netStallEvery > 0.0 && netStallMs > 0.0)
+            || (sendStallEvery > 0.0 && sendStallMs > 0.0);
     }
     juce::String role          = "both";  // both | send | recv
     juce::String peerHost      = {};
@@ -212,6 +215,8 @@ bool parseArgs (int argc, char** argv, Options& o)
         else if (a == "--reprepare-at")    { if (! need (++i)) return false; o.reprepareAtSec = std::atof (argv[i]); }
         else if (a == "--stall-at")        { if (! need (++i)) return false; o.stallAtSec = std::atof (argv[i]); }
         else if (a == "--stall-ms")        { if (! need (++i)) return false; o.stallMs = std::atof (argv[i]); }
+        else if (a == "--send-stall-every") { if (! need (++i)) return false; o.sendStallEvery = std::atof (argv[i]); }
+        else if (a == "--send-stall-ms")   { if (! need (++i)) return false; o.sendStallMs = std::atof (argv[i]); }
         else if (a == "--rewind-at")       { if (! need (++i)) return false; o.rewindAtSec = std::atof (argv[i]); }
         else if (a == "--counter-start")   { if (! need (++i)) return false; o.counterStart = std::atof (argv[i]); }
         else if (a == "--loss-pct")        { if (! need (++i)) return false; o.lossPct = std::atof (argv[i]); }
@@ -650,7 +655,14 @@ struct Driver
         for (int i = skip + 1; i < captureFramesNow; ++i)
             if (std::abs (x[i] - x[i - 1]) > maxStep)
             {
-                if (i - lastClick > sr / 1000) ++clicks;
+                if (i - lastClick > sr / 1000)
+                {
+                    ++clicks;
+                    // Where it was: lines up with the per-second trace.
+                    if (clicks <= 20)
+                        std::cerr << "CLICK ch=" << channel << " t=" << (double) i / sr
+                                  << " step=" << (x[i] - x[i - 1]) << "\n";
+                }
                 lastClick = i;
             }
     }
@@ -696,6 +708,7 @@ struct Driver
         bool reprepared = false;
         bool stalled    = false;
         bool rewound    = false;
+        double nextSendStallSec = 0.0;
 
         while (! stopFlag.load (std::memory_order_acquire))
         {
@@ -723,6 +736,12 @@ struct Driver
                 stalled = true;
                 std::this_thread::sleep_for (std::chrono::duration<double, std::milli> (opts.stallMs));
                 next = std::chrono::steady_clock::now();
+            }
+            // The send thread is held up while the host keeps going.
+            if (opts.sendStallEvery > 0.0 && opts.sendStallMs > 0.0 && elapsedSec >= nextSendStallSec)
+            {
+                if (nextSendStallSec > 0.0) send.stallSendThreadForTesting ((int) opts.sendStallMs);
+                nextSendStallSec = (std::floor (elapsedSec / opts.sendStallEvery) + 1.0) * opts.sendStallEvery;
             }
             if (! rewound && opts.rewindAtSec >= 0.0 && elapsedSec >= opts.rewindAtSec)
             {

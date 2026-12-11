@@ -685,6 +685,23 @@ def test_periodic_wifi_holds_do_not_wobble_pitch(pattern, tmp_path):
     assert rc < 1000e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
 
 
+@_retry_once
+def test_held_up_send_thread_does_not_click(tmp_path):
+    """Ubuntu sending 36 channels to a Mac over Wi-Fi: the send thread went
+    35-40 ms without sending while the host kept pushing audio. The sender's
+    FIFO held ~40 ms, so it dropped a block; the frame count skips a dropped
+    block, so the receiver had no gap to see and played a click. A late
+    send thread only delivers its backlog late, as a burst robust mode
+    absorbs."""
+    m = run_loopback("smoke", 30, tmp_path / "m.json", robust=1, channels=36,
+                     send_stall_every=3, send_stall_ms=60)
+    # Sender-side drops first: a run of 3 blocks is a whole number of
+    # cycles of the test tones and splices in without a step.
+    assert m["audio_overruns"] == 0, f"sender dropped {m['audio_overruns']} blocks"
+    assert m["clicks"] == 0, f"clicks={m['clicks']}"
+    assert m["dropout_ms"] == 0, f"dropout {m['dropout_ms']} ms"
+
+
 # ---------------------------------------------------------------------------
 # Soak — env-gated; only runs when explicitly requested.
 # ---------------------------------------------------------------------------
