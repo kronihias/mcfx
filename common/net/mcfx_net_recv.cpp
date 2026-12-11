@@ -2855,22 +2855,28 @@ void RecvStream::pullAndMix (float* const* out,
     {
         const double rawNow = std::chrono::duration<double> (
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        const double predicted = cbSmoothSec + cbPrevBlockSec;
-        if (! cbSmoothInited
-            || std::abs (rawNow - predicted) > juce::jmax (0.05, 2.0 * cbPrevBlockSec))
+        const double nominal = (outputSampleRate > 0) ? 1.0 / (double) outputSampleRate : 0.0;
+        if (! cbSmoothInited) cbSecPerFrame = nominal;
+        const double prevSec   = (double) cbPrevFrames * cbSecPerFrame;
+        const double predicted = cbSmoothSec + prevSec;
+        if (! cbSmoothInited || cbPrevFrames <= 0
+            || std::abs (rawNow - predicted) > juce::jmax (0.05, 2.0 * prevSec))
         {
             // First block, or the callback really moved (a stall, a
-            // dropped buffer run): start over from the clock.
+            // dropped buffer run): start over from the clock. The learnt
+            // frame length stays: the device clock hasn't changed.
             cbSmoothSec    = rawNow;
             cbSmoothInited = true;
         }
         else
         {
-            const double k = 1.0 - std::exp (-cbPrevBlockSec / 0.5);
-            cbSmoothSec = predicted + k * (rawNow - predicted);
+            const double e = rawNow - predicted;
+            const double b = 2.0 * juce::MathConstants<double>::pi * 0.2 * prevSec;
+            cbSmoothSec    = predicted + std::sqrt (2.0) * b * e;
+            cbSecPerFrame  = juce::jlimit (0.9 * nominal, 1.1 * nominal,
+                                           cbSecPerFrame + b * b * e / (double) cbPrevFrames);
         }
-        cbPrevBlockSec = (outputSampleRate > 0)
-            ? (double) blockSize / (double) outputSampleRate : 0.0;
+        cbPrevFrames = blockSize;
     }
 
     // Stale peers are evicted off the audio thread, in netHousekeeping().

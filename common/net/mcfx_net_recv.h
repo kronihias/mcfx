@@ -384,14 +384,18 @@ private:
     int    pullFastSilenceLogged = 0; // counts log spam — only print once per entry
 
     // Start time of the current host block with the scheduling jitter of the
-    // audio callback taken out: it advances by the length of each block and
-    // is pulled towards the clock with a 0.5 s time constant. The rate loop
-    // compares the sender's (already smoothed) packet timeline against the
-    // time of the callback; with a long host block the raw clock put the
-    // callback's jitter straight into the resampling ratio.
+    // audio callback taken out: a second-order DLL on the callback times
+    // (~0.2 Hz) that also learns how long a frame really takes. The rate
+    // loop compares the sender's (already smoothed) packet timeline against
+    // the time of the callback; with a long host block the raw clock put the
+    // callback's jitter straight into the resampling ratio. A first-order
+    // smoother stepping by the nominal block length lagged a device clock
+    // that runs off nominal by (offset x 0.5 s): at 6 % that is more than
+    // the whole buffer, and the rate loop pulled the wrong way.
     // Audio-thread only.
     double cbSmoothSec     = 0.0;
-    double cbPrevBlockSec  = 0.0;
+    double cbSecPerFrame   = 0.0;   // learnt length of one output frame
+    int    cbPrevFrames    = 0;
     bool   cbSmoothInited  = false;
 
     // Set by the audio thread, printed by NetThread.
