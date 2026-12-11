@@ -177,6 +177,15 @@ public:
         absoluteFrame.store (frame, std::memory_order_relaxed);
     }
 
+    // Test hook: SendThread sleeps this long on its next pass, standing in
+    // for a send thread the OS holds up (a sendto() blocked on a full send
+    // queue, a scheduling hiccup) while the audio thread keeps pushing.
+    void stallSendThreadForTesting (int ms) noexcept
+    {
+        testStallMs.store (ms, std::memory_order_relaxed);
+        wake.signal();
+    }
+
     // The UDP port we're listening on for inbound control packets. Lets
     // Bonjour advertise the right address so receivers can invite us.
     int getListenPort() const noexcept { return listenPort; }
@@ -246,6 +255,7 @@ private:
     std::atomic<uint64_t> sentPackets    { 0 };
     std::atomic<uint64_t> sentBytes      { 0 };
     std::atomic<uint64_t> audioOverruns  { 0 };
+    std::atomic<int>      testStallMs    { 0 };
 
     // ---- Retransmission history ------------------------------------------
     // Fixed-size slots, one per DATA packet sent, written by SendThread in
