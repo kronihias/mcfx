@@ -482,6 +482,7 @@ struct RecvStream::PeerStream
     int    rcBlocksToFastPhase   = 0;   // ~4 s of host blocks; computed at create
     bool   rcInited = false;            // false → use first-block jump-correct
     bool   rcSoftReprime = false;       // next init keeps rcHeldZ3, no mute (armReprime)
+    bool   rcAlignPending = false;      // soft re-prime: zero the first DLL-path error (audio thread)
     double rcHeldZ3      = 0.0;
     double rcNominalRatio = 1.0;        // outputSR / senderSR
     // Output-mute state — silences this peer's output until the rate
@@ -601,12 +602,15 @@ struct RecvStream::PeerStream
     double   dllRunStartSec = 0.0;   // arrival and sender frame where the
     uint64_t dllRunStartK   = 0;     // current same-sign run (re)started
     double   dllRunFloor[3] = {};    // per third of the run: the error closest to zero
+    double   dllStepSumSec  = 0.0;   // NetThread: every re-anchor so far, summed; never reset
     int      dllHoldRun     = 0;     // consecutive late clamped updates
 
     // SPSC seqlock pair. NetThread writes the inactive slot and bumps
     // `dllSeq` by 2 with release ordering; audio thread acquire-loads,
     // reads the indexed slot, re-loads to verify stability.
-    struct DllSnap { uint64_t k = 0; double t = 0.0; double dt = 0.0; };
+    // step: running sum of the re-anchors (s) up to this anchor, so the
+    // audio thread can tell which of its anchors sit on which timeline.
+    struct DllSnap { uint64_t k = 0; double t = 0.0; double dt = 0.0; double step = 0.0; };
     std::atomic<uint32_t> dllSeq { 0 };
     DllSnap               dllSlot[2];
 
@@ -615,6 +619,7 @@ struct RecvStream::PeerStream
     // instant. Only the audio thread writes these.
     uint64_t dllAK0 = 0, dllAK1 = 0;
     double   dllAT0 = 0.0, dllAT1 = 0.0;
+    double   dllAStep1 = 0.0;          // DllSnap::step of the dllAK1 anchor
     double   dllADt = 0.0;
     bool     dllAudioPrimed   = false;
     int      dllAudioSnapsSeen = 0;
@@ -651,6 +656,7 @@ struct RecvStream::PeerStream
         dllSlot[slot].k  = k;
         dllSlot[slot].t  = t;
         dllSlot[slot].dt = dt;
+        dllSlot[slot].step = dllStepSumSec;
         dllSeq.store (seq + 2, std::memory_order_release);
     }
 
@@ -665,6 +671,7 @@ struct RecvStream::PeerStream
             snap.k  = dllSlot[slot].k;
             snap.t  = dllSlot[slot].t;
             snap.dt = dllSlot[slot].dt;
+            snap.step = dllSlot[slot].step;
             const uint32_t s2 = dllSeq.load (std::memory_order_acquire);
             if (s1 == s2) return snap;
             // NetThread published mid-read; retry. Bounded — NetThread
@@ -801,6 +808,7 @@ struct RecvStream::PeerStream
         {
             dllDt       = dllDtBeforeRun;
             dllT0      += dllRunFloor[2];
+            dllStepSumSec += dllRunFloor[2];
             dllClampRun = 0;
             dllHoldRun  = 0;
             setDllBw (0.05);
@@ -3044,6 +3052,7 @@ void RecvStream::pullAndMix (float* const* out,
         if (! p->rcInited)
         {
             const bool   soft    = p->rcSoftReprime;
+            p->rcAlignPending = soft;
             const double heldZ3  = p->rcHeldZ3;
             p->resetRateLoop();
             p->setLoopBw (0.5);
@@ -3126,12 +3135,14 @@ void RecvStream::pullAndMix (float* const* out,
                     p->dllAK0 = p->dllAK1 = newest.k;
                     p->dllAT0 = p->dllAT1 = newest.t;
                     p->dllADt = newest.dt;
+                    p->dllAStep1 = newest.step;
                     ++p->dllAudioSnapsSeen;
                 }
                 else if (newest.k != p->dllAK1)
                 {
                     p->dllAK0 = p->dllAK1;
-                    p->dllAT0 = p->dllAT1;
+                    p->dllAT0 = p->dllAT1 + (newest.step - p->dllAStep1);
+                    p->dllAStep1 = newest.step;
                     p->dllAK1 = newest.k;
                     p->dllAT1 = newest.t;
                     p->dllADt = newest.dt;
@@ -3142,11 +3153,26 @@ void RecvStream::pullAndMix (float* const* out,
         }
         else if (newest.k != p->dllAK1)
         {
+            // The DLL re-anchored since the last anchor: the sender's
+            // packets now arrive that much later (or earlier) for good, as
+            // far as it can tell. Move the older anchor onto the new
+            // timeline, and the loop's operating point with it, so the
+            // error carries on where it was instead of jumping by the
+            // whole step. The step is real - the buffer is that much
+            // shallower (or deeper) now - but the target slew walks the
+            // depth back at a pitch nobody hears. Fed through the loop it
+            // came back at the loop's own pace: an 85 ms Wi-Fi delay
+            // episode of a few seconds swung the pitch -80 and +73 cents,
+            // once as it began and once as it ended. The pair cancels now.
+            const double stepSec = newest.step - p->dllAStep1;
             p->dllAK0 = p->dllAK1;
-            p->dllAT0 = p->dllAT1;
+            p->dllAT0 = p->dllAT1 + stepSec;
+            p->dllAStep1 = newest.step;
             p->dllAK1 = newest.k;
             p->dllAT1 = newest.t;
             p->dllADt = newest.dt;
+            if (stepSec != 0.0 && newest.dt > 0.0)
+                p->prefillSmoothFrames -= stepSec / newest.dt * (double) p->period;
         }
 
         // err signal feeding the 3rd-order rate loop. With the DLL primed
@@ -3197,6 +3223,24 @@ void RecvStream::pullAndMix (float* const* out,
                                    + (double) p->period / 2.0
                                    + offset;
             err = (predictedWriteNow - (double) curRead0) - dllTarget;
+
+            // First DLL-path block after a soft re-prime. The stream primed
+            // on what actually arrived, but the DLL may not agree yet: in a
+            // Wi-Fi delay episode it coasts on its old line, which runs as
+            // far ahead of the delayed packets as the delay. Playing on at
+            // once, the loop met that as its first error - 85 ms of it, a
+            // +4.6 % pitch swing - while unmuted. Start the loop on the
+            // depth it primed at instead and leave the rest to the target
+            // slew; a re-anchor later moves the target back by itself.
+            if (p->rcAlignPending)
+            {
+                p->rcAlignPending = false;
+                if (p->prefillSmoothInited)
+                {
+                    p->prefillSmoothFrames += err;
+                    err = 0.0;
+                }
+            }
         }
         else
         {

@@ -685,6 +685,27 @@ def test_periodic_wifi_holds_do_not_wobble_pitch(pattern, tmp_path):
     assert rc < 1000e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
 
 
+@pytest.mark.parametrize("robust", [1, 2])
+@_retry_once
+def test_long_wifi_delay_episode_does_not_bend_pitch(robust, tmp_path):
+    """Ubuntu sending 36 channels to a Mac over Wi-Fi: the link carried
+    everything 85 ms late for seconds. Past half a second the arrival-time
+    DLL takes that for a timing step and re-anchors, as it began and again
+    as it ended, and the rate loop chased each step: -80 and +73 cents. In
+    Auto mode the first such episode also starves the shallow buffer, and
+    the stream re-primed mid-episode against a DLL still on its old line:
+    +4.6 %, unmuted. A step moves the loop's operating point now and the
+    depth comes back through the target slew."""
+    m = run_loopback("smoke", 60, tmp_path / "m.json", robust=robust,
+                     channels=36, net_stall_every=20, net_stall_ms=3000,
+                     net_stall_delay_ms=85)
+    assert m["underruns"] <= 1, f"underruns={m['underruns']}"
+    spread = _pitch_spread_cents(m)
+    assert spread < 2.0, f"pitch moved {spread:.2f} cents"
+    rc = max(abs(e["rcorr"] - 1.0) for e in m["trace"] if e["t"] >= 10)
+    assert rc < 1500e-6, f"rate correction reached {rc * 1e6:.0f} ppm"
+
+
 @_retry_once
 def test_held_up_send_thread_does_not_click(tmp_path):
     """Ubuntu sending 36 channels to a Mac over Wi-Fi: the send thread went
