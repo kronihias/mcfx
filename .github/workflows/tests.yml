@@ -120,7 +120,14 @@ jobs:
           esac
           curl -sSL -o pluginval.zip \
             "https://github.com/Tracktion/pluginval/releases/download/v1.0.3/$asset"
-          unzip -q pluginval.zip -d pluginval_bin
+          # The Windows runner image no longer ships unzip. Python's zipfile
+          # does there; elsewhere unzip keeps the permissions the macOS app
+          # bundle needs.
+          if command -v unzip > /dev/null; then
+            unzip -q pluginval.zip -d pluginval_bin
+          else
+            python -c "import zipfile; zipfile.ZipFile('pluginval.zip').extractall('pluginval_bin')"
+          fi
           case "${{ runner.os }}" in
             macOS)   echo "PLUGINVAL=$PWD/pluginval_bin/pluginval.app/Contents/MacOS/pluginval" >> $GITHUB_ENV ;;
             # pwd -W: Git Bash's $PWD is a Unix-style path that Python on
