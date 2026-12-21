@@ -307,10 +307,20 @@ Use **cmake-gui** or **cmake/ccmake** from the terminal.
 ---
 
 ## Changelog
-### Unreleased
+### 0.9.4 (2026-12-21)
 
-- `mcfx_convolver`: first and maximum partition size up to 32768 (was 8192), for long linear-phase FIRs at high sample rates. The default maximum stays 8192. A large first partition is computed in one audio callback, so it can cause CPU spikes at small host block sizes.
+- `mcfx_send`, `mcfx_receive`: **automatic Wi-Fi mode** — lost packets are requested again from the sender and late or reordered packets are still used. Each stream starts on the low-latency path, repairs a stray lost packet without adding latency, and switches itself to a deeper, jitter-following buffer (60–300 ms) only when the link needs it; it switches back after two clean minutes. Neither switch interrupts the audio. Nothing to set up, and older versions on the network keep working (without resends).
+- `mcfx_receive`: the editor shows the **measured latency** per sender (the buffer actually held, "now -> target" while it moves), whether Wi-Fi mode is on, and recovered / lost packet counts.
+- `mcfx_send`: selectable traffic class (Voice / Video / Best effort).
+- `mcfx_receive`: Wi-Fi links that hold packets back and deliver them late or in a burst no longer bend the pitch (was up to 80 cents); a link stall costs one dropout instead of 10–20 s of detuned audio.
+- `mcfx_receive`: starts up promptly at any host block size — with 256 samples or more it stayed silent for about 5 s, and from 2048 samples it never locked.
+- `mcfx_receive`: holds its buffer depth when the audio device's clock runs off nominal (underran constantly at large offsets).
+- `mcfx_send`: a send thread that is held up for a moment delivers its audio late instead of dropping a block (was an audible click); no added latency.
+- `mcfx_convolver`: first and maximum partition size up to 32768 (was 8192), for long linear-phase FIRs at high sample rates and very long impulse responses. The default maximum stays 8192. A large first partition is computed in one audio callback, so it can cause CPU spikes at small host block sizes.
 - `mcfx_convolver`: reports the length of the longest impulse response as its tail, so hosts that honour the tail no longer cut it off (was always zero).
+- `mcfx_meter`: spectrum, band and spectrogram views analyse FFT frames on a fixed sample grid, so short events read the same wherever they fall (was up to 8.5 dB apart) and long spectrogram spans no longer skip audio.
+- `mcfx_meter`: the scope, spectrum, spectrogram and band views never show a click that was not in the signal — the capture no longer loses blocks while the GUI reads it, and audio from before and after an interruption is not joined together.
+- `mcfx_mimoeq`: fix data races between host automation and the editor that could crash the plug-in; the audio thread no longer touches the EQ model.
 
 ### 0.9.3 (2026-11-20)
 
